@@ -1,4 +1,4 @@
-# gateway-checks (v0 skeleton, not yet required by any ruleset)
+# gateway-checks (v0.1 plumbing, ruleset in evaluate mode)
 Protected repo (v0 skeleton) holding SOV's required checks. Coding agents (app sov-writer) have NO access to this repo.
 The org ruleset on sovereignworks/sov requires workflow `.github/workflows/sov-required.yml` from THIS repo at a pinned sha
 (ruleset rule type `workflows`), plus a merge queue with max_entries_to_merge = 1 (tested tree = landed tree).
