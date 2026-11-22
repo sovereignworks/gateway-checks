@@ -1,0 +1,66 @@
+# v0 skeleton, not yet required by any ruleset (RM-Aule 2026-11-22, story 58aa1d1e). Lives
+# which coding agents cannot push to. Enforced on sovereignworks/sov by an org ruleset rule "workflows"
+# (repository_id = gateway-checks, path = this file, sha = a pinned commit), so a PR cannot edit or skip it.
+# Numbers in brackets are the checks in notes/LAND-PATH-CHECKS-20261121.md.
+name: sov-required
+on:
+  pull_request:
+  merge_group:
+permissions: { contents: read }
+concurrency: { group: "sov-required-${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}", cancel-in-progress: false }
+env:
+  BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+jobs:
+  # ---- trusted analysis: reads the candidate as DATA, never executes it; tools come from the trusted base ref ----
+  analyse:
+    runs-on: [self-hosted, sov-trusted]
+    steps:
+      - name: Trusted tools at the base commit
+        uses: actions/checkout@v4
+        with: { ref: "${{ env.BASE_SHA }}", path: trusted, fetch-depth: 0 }
+      - name: Candidate as data
+        uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", path: cand, fetch-depth: 0, persist-credentials: false }
+      - name: "[2][18] non-empty diff + strict patch id (UTF-8 safe, fail closed)"
+        run: python trusted/tools/ci/patch_id.py --base "$BASE_SHA" --head "$HEAD_SHA" --repo cand --out patch.json
+      - name: "[1][14] custody + protected paths + secret-reading content need a person go for THIS patch id"
+        run: python trusted/tools/ci/protected.py --patch patch.json --repo cand --approvals trusted/control/approvals.jsonl
+      - name: "[9][10] test changes approved for this patch id; locked tests unchanged"
+        run: python trusted/tools/ci/test_guard.py --patch patch.json --repo cand --approvals trusted/control/test-changes-approved.jsonl
+      - name: "[11][16] Semgrep changed-line ratchet with rules + baseline from the TRUSTED ref"
+        run: python -m sov_build.checks.semgrep_ratchet --rules trusted/tools/semgrep --baseline trusted/tools/semgrep/baseline.json --repo cand --base "$BASE_SHA"
+      - name: "[15][33] gitleaks on every commit in base..head"
+        run: gitleaks git cand --log-opts="$BASE_SHA..$HEAD_SHA" --redact --exit-code 1
+      - name: "[22][23] uv lock --check and EOL, from trusted tools"
+        run: python trusted/tools/ci/lock_and_eol.py --repo cand --base "$BASE_SHA"
+      - name: "[3][4][5][19][28] admission: dependencies landed, step-back record, WIP, landing order, holds"
+        run: python trusted/tools/ci/admission.py --patch patch.json --pr "${{ github.event.pull_request.number }}"
+  # ---- candidate execution: ephemeral runner, no credentials, no network beyond package mirrors ----
+  pair:
+    runs-on: [self-hosted, sov-ephemeral]
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0, persist-credentials: false }
+      - name: "[6][8][12][17] base vs tip test pair (all pair_ok proofs, never-ran = fail, flaky rule)"
+        run: python tools/ci/run_pair.py --base "$BASE_SHA" --head "$HEAD_SHA" --out pair.json
+      - name: "[24] architecture maps --check (never regenerate)"
+        run: python packages/sov-build/scripts/architecture_maps.py --check
+      - uses: actions/upload-artifact@v4
+        with: { name: pair, path: pair.json }
+  review:
+    runs-on: [self-hosted, sov-trusted]
+    steps:
+      - name: "[7][13][29] cross-family review verdict bound to this exact sha (posted by the review job)"
+        run: python trusted/tools/ci/review_verdict.py --sha "$HEAD_SHA" --require-family-differs
+  # ---- the one gate the ruleset requires: every predicate RAN and passed (skipped = fail) ----
+  all-predicates-ran:
+    if: always()
+    needs: [analyse, pair, review]
+    runs-on: ubuntu-latest
+    steps:
+      - name: "every needed job succeeded (a skipped or cancelled job fails the gate)"
+        run: |
+          test "${{ needs.analyse.result }}" = success
+          test "${{ needs.pair.result }}" = success
+          test "${{ needs.review.result }}" = success
