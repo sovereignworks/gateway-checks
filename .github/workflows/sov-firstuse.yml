@@ -1,0 +1,45 @@
+name: sov-firstuse
+on:
+  workflow_call:
+    inputs:
+      checks_sha:
+        required: true
+        type: string
+permissions: { contents: read }
+jobs:
+  first-use:
+    runs-on: [self-hosted, gateway]
+    steps:
+      - name: Run first-use tests and report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHECKS_SHA: ${{ inputs.checks_sha }}
+        run: |
+          set -eu
+          test "$GITHUB_REPOSITORY" = sovereignworks/gateway-sandbox
+          test "$EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CALLER_WORKFLOW_REF" = 'sovereignworks/gateway-sandbox/.github/workflows/sov-firstuse.yml@refs/heads/main'
+          trusted_sha=$CHECKS_SHA
+          for sha in "$BASE_SHA" "$HEAD_SHA" "$trusted_sha"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$sha" != 0000000000000000000000000000000000000000 ]]
+          done
+          scratch=$(mktemp -d "${RUNNER_TEMP}/gateway.XXXXXXXX")
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init -q "$scratch/checks"
+          git -C "$scratch/checks" -c http.extraheader="$auth" fetch --no-tags https://github.com/sovereignworks/gateway-checks "$trusted_sha"
+          git -C "$scratch/checks" checkout --detach "$trusted_sha"
+          for tree in base head; do
+            sha=$BASE_SHA
+            if [ "$tree" = head ]; then sha=$HEAD_SHA; fi
+            git init -q "$scratch/$tree"
+            git -C "$scratch/$tree" -c http.extraheader="$auth" fetch --no-tags "https://github.com/$GITHUB_REPOSITORY" "$sha"
+            git -C "$scratch/$tree" checkout --detach "$sha"
+          done
+          unset auth GH_TOKEN
+          python3 -I "$scratch/checks/checks/first_use.py" "$scratch/base" "$scratch/head" "${GITHUB_REPOSITORY##*/}"
