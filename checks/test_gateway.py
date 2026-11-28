@@ -311,7 +311,19 @@ class TargetRepos(unittest.TestCase):
             config = tomllib.load(stream)
         self.assertEqual(test_command(SOV_REPO), config['test']['command'])
         self.assertEqual(test_command(SOV_REPO)[-2:], ['{checks}/pytest_junit.py', '{junit}'])
-        self.assertEqual(config['test']['plugins'], ['pytest_timeout'])
+        self.assertEqual(config['test']['plugins'], [])
+        self.assertEqual(config['test']['packages']['sov-agile']['plugins'], ['pytest_timeout'])
+        target = load_target(SOV_REPO)
+        self.assertEqual(target.plugins, ())
+        self.assertEqual(target.packages['sov-agile'].plugins, ('pytest_timeout',))
+        self.assertEqual(target.packages['sov-works'].plugins, ())
+        for name, settings in target.packages.items():
+            with self.subTest(package=name):
+                self.assertEqual(settings.plugins, ('pytest_timeout',) if name == 'sov-agile' else ())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            self.assertEqual(pytest_settings(target, root, root / 'packages/sov-agile')[2], ('pytest_timeout',))
+            self.assertEqual(pytest_settings(target, root, root / 'packages/sov-works')[2], ())
 
     def test_sandbox_config_preserves_the_v02_command_and_approval_path(self):
         config = load_target(REPO)
@@ -2047,3 +2059,4 @@ class Round9Hardening(unittest.TestCase):
         self.assertEqual(len(only_message.splitlines()), 1)
         for forbidden in (child_val, 'OTHER', tok_val, f'<env:{tok_name}>'):
             self.assertNotIn(forbidden, only_message)
+
