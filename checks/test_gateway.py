@@ -210,7 +210,7 @@ class TargetRepos(unittest.TestCase):
         ))
         self.assertEqual(len(config.packages), 20)
         packages = {'sov-works': 'sovereignworks', 'sov-works-site': 'sov-common'}
-        extras = {'sov-qual': ('test',), 'sov-works': ('test',)}
+        extras = {'sov-agent': ('dev', 'server'), 'sov-agile': ('dev', 'server'), 'sov-build': ('dev', 'server'), 'sov-env': ('dev', 'server', 'lite'), 'sov-jobs': ('store', 'native-v2', 'dev'), 'sov-qual': ('test',), 'sov-works': ('test',)}
         for name, settings in config.packages.items():
             with self.subTest(package=name):
                 self.assertEqual(settings.uv_project, 'workspace')
@@ -1073,7 +1073,7 @@ class OfflineUv(unittest.TestCase):
 
     def test_uv_argv_environment_and_working_directories(self):
         variants = (
-            ('sov-agent', self.root, ['--package', 'sov-agent', '--extra', 'dev']),
+            ('sov-agent', self.root, ['--package', 'sov-agent', '--extra', 'dev', '--extra', 'server', '--with', 'croniter']),
             ('sov-qual', self.root, ['--package', 'sov-qual', '--extra', 'test']),
             ('sov-works', self.root, ['--package', 'sovereignworks', '--extra', 'test']),
         )

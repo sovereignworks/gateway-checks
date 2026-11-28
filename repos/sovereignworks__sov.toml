@@ -17,8 +17,11 @@ bin = "/usr/local/bin/uv"
 cache_dir = "/opt/gateway/uv-cache"
 python = "/usr/bin/python3"
 
+# Per-package uv_extras and uv_with mapping from RM tick pair_stage.sh extras(), proven 11-03..11-24
+# (sov-works and sov-works-site retain their uv_package/uv_extras; the tick did not cover them).
 [test.packages."sov-agent"]
-uv_extras = ["dev"]
+uv_extras = ["dev", "server"]
+uv_with = ["croniter"]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
@@ -31,7 +34,7 @@ markers = [
 ]
 
 [test.packages."sov-agile"]
-uv_extras = ["dev"]
+uv_extras = ["dev", "server"]
 timeout = 300
 timeout_method = "thread"
 plugins = ["pytest_timeout"]
@@ -40,7 +43,7 @@ plugins = ["pytest_timeout"]
 uv_extras = ["dev"]
 
 [test.packages."sov-build"]
-uv_extras = ["dev"]
+uv_extras = ["dev", "server"]
 deselect = ["tests/test_qual_docker_live.py::test_qual_live_docker_container_cycle"]
 markers = [
     "unit: isolated test with a one second budget",
@@ -70,14 +73,14 @@ pythonpath = ["."]
 uv_extras = ["dev"]
 
 [test.packages."sov-env"]
-uv_extras = ["dev"]
+uv_extras = ["dev", "server", "lite"]
 markers = ["journey: end-to-end against real Docker and a real SOV-JOBS (slow)"]
 
 [test.packages."sov-flows"]
 uv_extras = ["dev"]
 
 [test.packages."sov-jobs"]
-uv_extras = ["dev"]
+uv_extras = ["store", "native-v2", "dev"]
 testpaths = ["sov_jobs/tests", "tests"]
 pythonpath = ["."]
 markers = [
@@ -145,4 +148,3 @@ label = "gateway"
 
 [approvals]
 dir = "approvals/sovereignworks__sov"
-
