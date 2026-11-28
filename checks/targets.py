@@ -12,14 +12,18 @@ import tomllib
 CHECKS_ROOT = Path(__file__).resolve().parents[1]
 SANDBOX_REPO = 'sovereignworks/gateway-sandbox'
 REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+')
+METADATA_PATHS = ('**/*.dist-info/**', '**/*.egg-info/**')
 PROTECTED_DEFAULTS = (
     '**/conftest.py', '**/pytest.ini', '**/tox.ini', '**/setup.cfg',
-    '**/pyproject.toml', '**/*.dist-info/**', '**/*.egg-info/**',
+    '**/pyproject.toml', *METADATA_PATHS,
     '.github/**', '**/CODEOWNERS',
 )
 UV_PROTECTED_DEFAULTS = ('**/uv.lock', '**/uv.toml', '**/.python-version', '**/.python-versions')
 CONFIG_KEYS = {
-    'test': {'command', 'paths', 'helper_dirs', 'plugins', 'ini_options', 'packages', 'uv'},
+    'test': {
+        'command', 'paths', 'helper_dirs', 'no_test_paths', 'plugins',
+        'ini_options', 'packages', 'uv', 'select',
+    },
     'protected': {'paths', 'deploy'},
     'runner': {'label'},
     'approvals': {'dir'},
@@ -68,8 +72,12 @@ class Target:
     ini_options: dict[str, str | tuple[str, ...]]
     packages: dict[str, PackageSettings] | None = None
     uv: UvSettings | None = None
+    select: str = 'all'
+    no_test_paths: tuple[str, ...] = ()
 
     def is_protected(self, path):
+        if is_package_metadata(path):
+            return True
         if any(matches_path(path, pattern) for pattern in self.protected_defaults + self.protected_paths):
             return True
         return (
@@ -81,6 +89,11 @@ class Target:
 
 def is_test_module(path):
     return fnmatchcase(path.rsplit('/', 1)[-1], 'test_*.py')
+
+
+def is_package_metadata(path):
+    folded = '/'.join(segment.casefold() for segment in path.split('/'))
+    return any(matches_path(folded, rule) for rule in METADATA_PATHS)
 
 
 def valid_globs(globs):
@@ -284,15 +297,22 @@ def load_target(repo):
     if test_paths is not None and (not test_paths or not valid_globs(test_paths)):
         raise TargetConfigError(f'{repo}: test.paths must be a nonempty list of repository-relative globs')
     helper_dirs = test.get('helper_dirs', [])
+    no_test_paths = test.get('no_test_paths', [])
     deploy = protected.get('deploy', [])
     for field, globs in (
-        ('test.helper_dirs', helper_dirs), ('protected.paths', protected_paths), ('protected.deploy', deploy),
+        ('test.helper_dirs', helper_dirs), ('test.no_test_paths', no_test_paths),
+        ('protected.paths', protected_paths), ('protected.deploy', deploy),
     ):
         if not valid_globs(globs):
             raise TargetConfigError(f'{repo}: {field} must be a list of repository-relative globs')
     plugins = pytest_plugins(repo, 'test.plugins', test.get('plugins', []))
     ini_options = pytest_ini_options(repo, test.get('ini_options', {}))
     packages = pytest_packages(repo, test['packages']) if 'packages' in test else None
+    select = test.get('select', 'all')
+    if select not in ('changed-packages', 'all'):
+        raise TargetConfigError(f'{repo}: test.select must be "changed-packages" or "all"')
+    if select == 'changed-packages' and (not packages or not test_paths):
+        raise TargetConfigError(f'{repo}: test.select = "changed-packages" requires test.packages and test.paths')
     uv = pytest_uv(repo, test.get('uv', {}))
     if uv is not None and not packages:
         raise TargetConfigError(f'{repo}: test.uv requires a nonempty test.packages table')
@@ -309,7 +329,7 @@ def load_target(repo):
         command=tuple(argv), test_paths=tuple(test_paths or ()), protected_paths=tuple(protected_paths),
         runner_label=label, approvals_dir=expected_dir, protected_defaults=protected_defaults,
         test_helper_dirs=tuple(helper_dirs), plugins=plugins, ini_options=ini_options, packages=packages,
-        uv=uv,
+        uv=uv, select=select, no_test_paths=tuple(no_test_paths),
     )
 
 
@@ -322,4 +342,3 @@ if __name__ == '__main__':
     except TargetConfigError as exc:
         print(f'Gateway target: {exc}', file=sys.stderr)
         raise SystemExit(1)
-
