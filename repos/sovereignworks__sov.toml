@@ -9,7 +9,14 @@ paths = [
 helper_dirs = ["packages/*/tests", "packages/sov-jobs/sov_jobs/tests"]
 plugins = ["pytest_timeout"]
 
+[test.uv]
+enabled = true
+bin = "/usr/local/bin/uv"
+cache_dir = "/opt/gateway/uv-cache"
+python = "/usr/bin/python3"
+
 [test.packages."sov-agent"]
+uv_extras = ["dev"]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
@@ -22,12 +29,15 @@ markers = [
 ]
 
 [test.packages."sov-agile"]
+uv_extras = ["dev"]
 timeout = 300
 timeout_method = "thread"
 
 [test.packages."sov-apps"]
+uv_extras = ["dev"]
 
 [test.packages."sov-build"]
+uv_extras = ["dev"]
 deselect = ["tests/test_qual_docker_live.py::test_qual_live_docker_container_cycle"]
 markers = [
     "unit: isolated test with a one second budget",
@@ -41,23 +51,30 @@ markers = [
 ]
 
 [test.packages."sov-common"]
+uv_extras = ["dev"]
 
 [test.packages."sov-console"]
+uv_extras = ["dev"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [test.packages."sov-council"]
+uv_extras = ["dev"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [test.packages."sov-deploy"]
+uv_extras = ["dev"]
 
 [test.packages."sov-env"]
+uv_extras = ["dev"]
 markers = ["journey: end-to-end against real Docker and a real SOV-JOBS (slow)"]
 
 [test.packages."sov-flows"]
+uv_extras = ["dev"]
 
 [test.packages."sov-jobs"]
+uv_extras = ["dev"]
 testpaths = ["sov_jobs/tests", "tests"]
 pythonpath = ["."]
 markers = [
@@ -66,21 +83,28 @@ markers = [
 ]
 
 [test.packages."sov-log"]
+uv_extras = ["dev"]
+uv_groups = ["dev"]
 
 [test.packages."sov-manual"]
+uv_extras = ["dev"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [test.packages."sov-ops"]
+uv_extras = ["dev"]
 markers = [
     "serial: requires exclusive test execution",
     "real_postgres: disposable real PostgreSQL; skipped means never ran",
 ]
 
 [test.packages."sov-qual"]
+uv_extras = ["test"]
 testpaths = ["tests"]
 
 [test.packages."sov-secrets"]
+uv_extras = ["dev"]
+uv_groups = ["dev"]
 testpaths = ["tests"]
 markers = [
     "native_windows: opt-in synthetic probe of the real Windows Credential Manager",
@@ -88,21 +112,28 @@ markers = [
 ]
 
 [test.packages."sov-src"]
+uv_extras = ["dev"]
 
 [test.packages."sov-store"]
+uv_extras = ["dev"]
 testpaths = ["tests"]
 markers = ["containers: needs Docker; starts throwaway sovstore-pg-* and sovstore-minio-* containers"]
 
 [test.packages."sov-works"]
+uv_package = "sovereignworks"
+uv_extras = ["test"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
 [test.packages."sov-works-site"]
+uv_package = "sov-common"
+uv_extras = ["dev"]
 
 [protected]
 paths = [
     "packages/sov-agent/sov_agent/redaction.py",
     "**/migrations/**",
+    "**/uv.lock",
 ]
 deploy = ["deploy/**", "packages/sov-ops/**"]
 
@@ -111,3 +142,4 @@ label = "gateway"
 
 [approvals]
 dir = "approvals/sovereignworks__sov"
+

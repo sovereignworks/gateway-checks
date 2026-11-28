@@ -238,8 +238,16 @@ def main(sink):
         if not checkout:
             raise ValueError('GATEWAY_CHECKOUT_ROOT is required for package tests')
         root = Path(checkout).resolve()
+        package_dir = os.environ.get('GATEWAY_PYTEST_PACKAGE_DIR')
+        if package_dir is not None:
+            project_env = os.environ.get('UV_PROJECT_ENVIRONMENT')
+            if not project_env or Path(sys.prefix).resolve() != Path(project_env).resolve():
+                raise RuntimeError('pytest requires the uv project environment')
+            pytest_root = Path(package_dir).resolve()
         if pytest_root.parent != root / 'packages':
             raise ValueError('pytest must start in a package directory')
+        if package_dir is not None:
+            os.chdir(pytest_root)
     paths = selected_files(root, os.environ.get('GATEWAY_SELECTED_TESTS'))
     prefix = pytest_root.relative_to(root)
     arguments = [Path(path).relative_to(prefix).as_posix() for path in paths]

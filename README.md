@@ -18,7 +18,9 @@ The trusted per-repo TOML in gateway-checks holds `test.command`, `test.plugins`
 
 Pytest monorepos can opt into one process per selected package with `[test.packages."<name>"]` in the trusted TOML, where `<name>` is a directory under `packages/`. Pair starts pytest in that directory with a generated INI. Packages inherit repo-wide settings and default to `testpaths = ["tests"]`. The package table can override `testpaths`, `pythonpath`, `markers`, `timeout`, and `timeout_method`, and can supply package-relative `deselect` node IDs and additional runner `plugins`. Package `testpaths` and `pythonpath` entries are relative to the package directory. `test.paths` still determines the explicit file selection. Pair validates and merges the package results into one JUnit report for each side.
 
-The Gateway runner needs Python 3.11 or newer. For `sovereignworks/sov`, it also needs pytest, pytest-timeout, and the sov test dependencies already installed for `python3`. Each base and candidate side has up to 900 seconds across all packages. The check runs the selected files from `packages/*/tests` and `packages/sov-jobs/sov_jobs/tests` and performs no installs.
+The Gateway runner needs Python 3.11 or newer. For `sovereignworks/sov`, each base and candidate side has up to 900 seconds across all packages. The check runs the selected files from `packages/*/tests` and `packages/sov-jobs/sov_jobs/tests`.
+
+With `[test.uv]` enabled, the `gh-runner-1` image supplies the pinned uv binary and a cache pre-filled from a pinned sov commit. Pair uses the trusted absolute `bin` and `cache_dir` to sync a temporary environment per package with `uv run --offline --frozen`. The trusted package table specifies `uv_extras` and `uv_groups`. `uv_package` defaults to the table name for workspace runs, and `uv_project = "standalone"` runs uv from the package directory with its own lockfile. Missing cache contents fail the package check. Changes to any sov `uv.lock` or `pyproject.toml` are protected and require rebuilding the runner image at a new pinned sov SHA.
 
 ## Protected defaults
 

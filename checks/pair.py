@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -91,11 +92,58 @@ def junit_cases(payload, nonce, root, returncode, selected=None):
     return elements
 
 
-def run_command(cwd, xml, command, env, deadline, limit):
-    with tempfile.TemporaryDirectory(prefix='gateway-child-') as child_directory:
+def uv_invocation(root, package, config):
+    label = f'{root.name}: package {package.name}'
+    uv = config.uv
+    settings = config.packages.get(package.name)
+    if settings is None:
+        raise RuntimeError(f'{label}: missing trusted uv package settings')
+    if not uv.bin.is_file() or not os.access(uv.bin, os.X_OK):
+        raise RuntimeError(f'{label}: uv binary missing or not executable: {uv.bin}')
+    if not uv.cache_dir.is_dir():
+        raise RuntimeError(f'{label}: uv cache directory missing: {uv.cache_dir}')
+    if not uv.python.is_file() or not os.access(uv.python, os.X_OK):
+        raise RuntimeError(f'{label}: trusted Python interpreter missing or not executable: {uv.python}')
+
+    cwd = package if settings.uv_project == 'standalone' else root
+    for filename in ('pyproject.toml', 'uv.lock'):
+        if not (cwd / filename).is_file():
+            raise RuntimeError(f'{label}: uv project file missing: {cwd / filename}')
+    argv = [
+        str(uv.bin), 'run', '--offline', '--frozen', '--no-config', '--no-default-groups',
+        '--python', str(uv.python),
+    ]
+    if settings.uv_project == 'workspace':
+        argv.extend(('--package', settings.uv_package))
+    for flag, names in (('--extra', settings.uv_extras), ('--group', settings.uv_groups)):
+        for name in names:
+            argv.extend((flag, name))
+    argv.extend(('--', 'python', '-I', '-B', '{checks}/pytest_junit.py', '{junit}'))
+    return cwd, argv, label
+
+
+def run_uv_process(argv, timeout, **kwargs):
+    # uv spawns Python, so the side deadline must stop both processes.
+    with subprocess.Popen(argv, start_new_session=True, **kwargs) as process:
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+
+
+def run_command(cwd, xml, command, env, deadline, limit, *, uv_label=None):
+    scratch_parent = xml.parent if uv_label is not None else None
+    with tempfile.TemporaryDirectory(prefix='gateway-child-', dir=scratch_parent) as child_directory:
         env = dict(env, HOME=child_directory, TMPDIR=child_directory, PYTHONDONTWRITEBYTECODE='1')
         if xml.is_relative_to(Path(child_directory)):
             raise ValueError('JUnit path must be outside the child directories')
+        if uv_label is not None:
+            # Keep installed metadata and runner plugins outside the checkout source paths.
+            env['UV_PROJECT_ENVIRONMENT'] = str(Path(child_directory) / 'venv')
         nonce = secrets.token_hex(32)
         fd = os.memfd_create(f'gateway-results-{nonce}', os.MFD_CLOEXEC)
         try:
@@ -104,16 +152,24 @@ def run_command(cwd, xml, command, env, deadline, limit):
             timeout = SIDE_TIMEOUT if deadline is None else deadline - monotonic()
             if timeout <= 0:
                 raise subprocess.TimeoutExpired(argv, SIDE_TIMEOUT)
-            result = subprocess.run(argv, cwd=cwd, env=env, pass_fds=(fd,), timeout=timeout,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            kwargs = dict(cwd=cwd, env=env, pass_fds=(fd,),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if uv_label is None:
+                returncode = subprocess.run(argv, timeout=timeout, **kwargs).returncode
+            else:
+                try:
+                    returncode = run_uv_process(argv, timeout, **kwargs)
+                except OSError as exc:
+                    raise RuntimeError(f'{uv_label}: cannot run offline uv: {exc}') from exc
             if os.fstat(fd).st_size > limit:
                 raise ValueError('result stream exceeds the size limit')
             payload = os.pread(fd, limit + 1, 0)
         finally:
             os.close(fd)
     if not payload or len(payload) > limit:
-        raise RuntimeError(f'{cwd.name}: test command produced no usable result stream (exit {result.returncode})')
-    return payload, nonce, result.returncode
+        command_label = f'{cwd.name}: test command' if uv_label is None else f'{uv_label}: offline uv/pytest'
+        raise RuntimeError(f'{command_label} produced no usable result stream (exit {returncode})')
+    return payload, nonce, returncode
 
 
 def run_suite(root, xml, command, selected=None, *, repo=None):
@@ -128,6 +184,7 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
         config = load_target(repo)
         env['GATEWAY_TARGET_REPO'] = repo
 
+    uv = config.uv if config is not None else None
     grouped = config is not None and config.packages is not None
     deadline = None
     if grouped:
@@ -144,8 +201,18 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
     for done, (cwd, paths) in enumerate(groups.items()):
         if paths is not None:
             env['GATEWAY_SELECTED_TESTS'] = json.dumps(paths)
+        run_cwd, package_command, uv_label = cwd, command, None
+        if uv is not None:
+            run_cwd, package_command, uv_label = uv_invocation(root, cwd, config)
+            env.update(
+                UV_OFFLINE='1', UV_CACHE_DIR=str(uv.cache_dir), UV_NO_CONFIG='1',
+                UV_PYTHON=str(uv.python), UV_PYTHON_DOWNLOADS='never',
+                UV_PYTHON_PREFERENCE='only-system', GATEWAY_PYTEST_PACKAGE_DIR=str(cwd),
+            )
         try:
-            payload, nonce, returncode = run_command(cwd, xml, command, env, deadline, limit)
+            payload, nonce, returncode = run_command(
+                run_cwd, xml, package_command, env, deadline, limit, uv_label=uv_label,
+            )
         except subprocess.TimeoutExpired as exc:
             if deadline is None:
                 raise
