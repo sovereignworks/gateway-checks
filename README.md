@@ -1,6 +1,6 @@
 # Gateway checks
 
-Step 2 covers `sovereignworks/gateway-sandbox`. Pair and first use select the test command by repository name from `repos/` at the trusted gateway-checks checkout. Analyse checks test-edit approvals against the full stable patch ID. The rollback exception requires the `rollback` label, the `sov-writer[bot]` author, and a patch ID matching the inverse of exactly one first-parent main commit.
+Step 2 required checks cover `sovereignworks/gateway-sandbox` and `sovereignworks/sov`. First use runs for the sandbox. Pair and first use select the test command by repository name from `repos/` at the trusted gateway-checks checkout. Analyse checks repository-specific test-edit approvals against the full stable patch ID. The rollback exception requires the `rollback` label, the `sov-writer[bot]` author, and a patch ID matching the inverse of exactly one first-parent main commit.
 
 ## Limits of test execution
 

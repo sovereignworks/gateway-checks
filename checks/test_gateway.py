@@ -1,14 +1,49 @@
 from collections import Counter
+from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from .suite_compare import new_reds
-from .test_edits import REPO, approval_matches, is_test_path, pull_for_patch, rollback_approved
+from .targets import SANDBOX_REPO, SOV_REPO
+from .test_edits import approval_matches, is_test_path, pull_for_patch, repo_approval_matches, rollback_approved
 from .first_use import _classify_first_use, _new_red_first_use_tests
 from .pair import main as pair_main, run_suite, test_command, test_count_drops, test_counts
+
+
+class TargetRepos(unittest.TestCase):
+    def check_repo(self, repo):
+        script = Path(__file__).with_name('targets.py')
+        return subprocess.run([sys.executable, '-I', str(script), repo],
+                              capture_output=True, text=True, timeout=10)
+
+    def test_allowed_repos_pass_the_repo_check(self):
+        for repo in (SANDBOX_REPO, SOV_REPO):
+            with self.subTest(repo=repo):
+                result = self.check_repo(repo)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unlisted_repo_fails_closed(self):
+        repo = 'sovereignworks/unlisted'
+        result = self.check_repo(repo)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('not allowlisted', result.stderr)
+        self.assertIn(repo, result.stderr)
+
+        script = Path(__file__).with_name('test_edits.py')
+        result = subprocess.run(
+            [sys.executable, '-I', '-B', str(script), 'unused', 'unused', 'a' * 40, 'b' * 40],
+            env={**os.environ, 'GITHUB_REPOSITORY': repo},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('not allowlisted', result.stderr)
+        self.assertIn(repo, result.stderr)
 
 
 class TestEdits(unittest.TestCase):
@@ -28,26 +63,45 @@ class TestEdits(unittest.TestCase):
             path.write_text('{"patch_id":"' + expected + '"}', encoding='utf-8')
             self.assertTrue(approval_matches(path, expected))
 
+    def test_approvals_are_repository_specific(self):
+        expected = 'a' * 40
+        filename = f'{expected[:16]}.json'
+        record = json.dumps({'patch_id': expected})
+        with tempfile.TemporaryDirectory() as directory:
+            approvals = Path(directory)
+            for repo, other in ((SOV_REPO, SANDBOX_REPO), (SANDBOX_REPO, SOV_REPO)):
+                with self.subTest(repo=repo):
+                    path = approvals / repo / filename
+                    path.parent.mkdir(parents=True)
+                    path.write_text(record, encoding='utf-8')
+                    self.assertTrue(repo_approval_matches(approvals, repo, expected))
+                    self.assertFalse(repo_approval_matches(approvals, other, expected))
+                    path.unlink()
+            (approvals / filename).write_text(record, encoding='utf-8')
+            self.assertTrue(repo_approval_matches(approvals, SANDBOX_REPO, expected))
+            self.assertFalse(repo_approval_matches(approvals, SOV_REPO, expected))
+
     def test_rollback_requires_label_bot_and_unique_inverse(self):
         expected = 'a' * 40
-        pr = {'base': {'ref': 'main', 'repo': {'full_name': REPO}},
+        pr = {'base': {'ref': 'main', 'repo': {'full_name': SANDBOX_REPO}},
               'user': {'login': 'sov-writer[bot]', 'type': 'Bot'},
               'labels': [{'name': 'rollback'}]}
-        self.assertTrue(rollback_approved(pr, expected, lambda: iter([expected])))
+        self.assertTrue(rollback_approved(pr, expected, lambda: iter([expected]), SANDBOX_REPO))
+        self.assertFalse(rollback_approved(pr, expected, lambda: iter([expected]), SOV_REPO))
         for change, ids in (({'labels': []}, [expected]),
                             ({'user': {'login': 'someone[bot]', 'type': 'Bot'}}, [expected]),
                             ({'user': {'login': 'sov-writer[bot]', 'type': 'User'}}, [expected]),
-                            ({'base': {'ref': 'other', 'repo': {'full_name': REPO}}}, [expected]),
+                            ({'base': {'ref': 'other', 'repo': {'full_name': SANDBOX_REPO}}}, [expected]),
                             ({}, ['b' * 40]), ({}, [expected, expected])):
             with self.subTest(change=change, ids=ids):
-                self.assertFalse(rollback_approved({**pr, **change}, expected, lambda: iter(ids)))
+                self.assertFalse(rollback_approved({**pr, **change}, expected, lambda: iter(ids), SANDBOX_REPO))
 
     def test_pull_request_metadata_is_bound_to_the_checked_shas(self):
         base, head = 'a' * 40, 'b' * 40
         pr = {'base': {'sha': base}, 'head': {'sha': head}}
         event = {'pull_request': pr}
-        self.assertEqual(pull_for_patch('pull_request', event, base, head, '', None), pr)
-        self.assertEqual(pull_for_patch('pull_request', event, base, 'c' * 40, '', None), {})
+        self.assertEqual(pull_for_patch('pull_request', event, base, head, '', None, SANDBOX_REPO), pr)
+        self.assertEqual(pull_for_patch('pull_request', event, base, 'c' * 40, '', None, SANDBOX_REPO), {})
 
 
 class SuiteComparison(unittest.TestCase):
@@ -111,6 +165,31 @@ class SuiteComparison(unittest.TestCase):
     def test_missing_trusted_command_fails_closed(self):
         with self.assertRaisesRegex(ValueError, 'no test command'):
             test_command('missing-repo')
+
+    def test_sov_command_loads_from_trusted_repo_config(self):
+        config = Path(__file__).resolve().parents[1] / 'repos' / 'sov.json'
+        self.assertEqual(test_command('sov'), json.loads(config.read_text(encoding='utf-8'))['command'])
+
+    @unittest.skipUnless(hasattr(os, 'memfd_create') and find_spec('pytest') is not None,
+                         'requires Linux and pytest')
+    def test_sov_command_runs_only_selected_files_when_given(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            root = scratch / 'target'
+            selected = 'packages/sample/tests/test_selected.py'
+            unselected = 'packages/sample/tests/test_unselected.py'
+            (root / selected).parent.mkdir(parents=True)
+            (root / selected).write_text('def test_pass(): pass\n', encoding='utf-8')
+            (root / unselected).write_text('def test_red(): assert False\n', encoding='utf-8')
+            (root / 'pytest.ini').write_text('[pytest]\naddopts = --untrusted-option\n', encoding='utf-8')
+            command = test_command('sov')
+            command[0] = sys.executable
+            selected_xml = scratch / 'selected.xml'
+            self.assertEqual(run_suite(root, selected_xml, command, [selected]), set())
+            self.assertEqual(test_counts(selected_xml), Counter({selected: 1}))
+            full_xml = scratch / 'full.xml'
+            self.assertEqual(run_suite(root, full_xml, command), {f'{unselected}::test_red'})
+            self.assertEqual(test_counts(full_xml), Counter({selected: 1, unselected: 1}))
 
 
 class FirstUseWorkflow(unittest.TestCase):
