@@ -1,0 +1,17 @@
+[test]
+command = ["python3", "-I", "-B", "{checks}/pytest_junit.py", "{junit}"]
+paths = ["packages/*/tests/**/test_*.py", "packages/*/tests/**/*_test.py"]
+
+[protected]
+paths = [
+    ".github/**",
+    "packages/sov-ops/hosts/**",
+    "packages/sov-agent/sov_agent/redaction.py",
+    "**/migrations/**",
+]
+
+[runner]
+label = "gateway"
+
+[approvals]
+dir = "approvals/sovereignworks__sov"

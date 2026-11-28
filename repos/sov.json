@@ -1,1 +1,0 @@
-{"command": ["python3", "-I", "-B", "{checks}/pytest_junit.py", "{junit}"]}

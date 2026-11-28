@@ -11,9 +11,10 @@ from urllib.request import Request, urlopen
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks.patch_id import patch_id
-from checks.targets import SANDBOX_REPO, check_target
+from checks.targets import CHECKS_ROOT, SANDBOX_REPO, TargetConfigError, load_target, matches_path
 
 
+REPO = SANDBOX_REPO
 WRITER = 'sov-writer[bot]'
 SHA = re.compile(r'[0-9a-f]{40}')
 QUEUE_REF = re.compile(r'refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9a-f]{40}')
@@ -31,10 +32,9 @@ def approval_matches(path, expected):
     return isinstance(record, dict) and record.get('patch_id') == expected
 
 
-def repo_approval_matches(approvals, repo, expected):
-    filename = f'{expected[:16]}.json'
-    return (approval_matches(approvals / repo / filename, expected) or
-            (repo == SANDBOX_REPO and approval_matches(approvals / filename, expected)))
+def repo_approval_matches(config, expected):
+    path = CHECKS_ROOT / config.approvals_dir / f'{expected[:16]}.json'
+    return path.resolve() == path and approval_matches(path, expected)
 
 
 def in_checkout(target, base, head):
@@ -67,7 +67,7 @@ def inverse_patch_ids():
         yield patch_id(commit, parents[0])
 
 
-def rollback_approved(pr, expected, reverse_ids, repo):
+def rollback_approved(pr, expected, reverse_ids, repo=REPO):
     return rollback_identity(pr, repo) and sum(pid == expected for pid in reverse_ids()) == 1
 
 
@@ -82,7 +82,7 @@ def queue_pull(number, token, repo):
         return json.load(response)
 
 
-def pull_for_patch(event_name, event, base, head, expected, token, repo):
+def pull_for_patch(event_name, event, base, head, expected, token, repo=REPO):
     if event_name == 'pull_request':
         pr = event.get('pull_request', {})
         return pr if pr.get('base', {}).get('sha') == base and pr.get('head', {}).get('sha') == head else {}
@@ -116,24 +116,34 @@ def pull_for_patch(event_name, event, base, head, expected, token, repo):
     return pr if patch_id(fork, pr_head) == expected else {}
 
 
-def main(target, approvals, base, head):
+def main(target, base, head):
     repo = os.environ.get('GITHUB_REPOSITORY', '')
-    if not check_target(repo):
+    try:
+        config = load_target(repo)
+    except TargetConfigError as exc:
+        print(f'analyse failed: {exc}', file=sys.stderr)
         return 1
-    approvals = Path(approvals).resolve()
+
     os.chdir(target)
     paths = git('diff', '--name-only', '-z', '--no-renames', base, head, '--')
     changed = [os.fsdecode(path) for path in paths.split(b'\0') if path]
-    tests = [path for path in changed if is_test_path(path)]
     if not changed:
         print('No changed paths')
         return 0
     expected = patch_id(base, head)
-    for path in tests:
-        print(f'Changed test file: {path!r}')
-    if not tests:
+    tests = []
+    protected = []
+    for path in changed:
+        if is_test_path(path) or any(matches_path(path, pattern) for pattern in config.test_paths):
+            tests.append(path)
+            print(f'Changed test file: {path!r}')
+        if any(matches_path(path, pattern) for pattern in config.protected_paths):
+            protected.append(path)
+            print(f'Changed protected file: {path!r}')
+    if not tests and not protected:
         return 0
-    approved = repo_approval_matches(approvals, repo, expected)
+
+    approved = repo_approval_matches(config, expected)
     if not approved and os.environ.get('GITHUB_EVENT_PATH'):
         try:
             event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
@@ -144,7 +154,8 @@ def main(target, approvals, base, head):
             # Avoid logging commands that contain the workflow token.
             print(f'Rollback verification unavailable ({type(exc).__name__})', file=sys.stderr)
     if not approved:
-        print(f'test edit needs approval for patch {expected}', file=sys.stderr)
+        kind = 'protected edit' if protected else 'test edit'
+        print(f'{kind} needs approval for patch {expected}', file=sys.stderr)
         return 1
     if output := os.environ.get('GITHUB_OUTPUT'):
         with Path(output).open('a', encoding='utf-8') as stream:

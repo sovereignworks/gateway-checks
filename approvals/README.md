@@ -1,6 +1,6 @@
 # Test-edit approvals
 
-Store approvals at `approvals/<owner>/<repo>/<patch16>.json`, where `patch16` is the first 16 hexadecimal characters of the full stable patch ID. The required workflow reads the approval for the target repository from the pinned gateway-checks commit and compares the full ID. The legacy path `approvals/<patch16>.json` is also accepted for `sovereignworks/gateway-sandbox` only.
+Store approvals as `<patch16>.json` in the target repository's configured `approvals.dir`. For `sovereignworks/sov`, use `approvals/sovereignworks__sov/<patch16>.json`. For `sovereignworks/gateway-sandbox`, use its legacy path `approvals/<patch16>.json`. The filename uses the first 16 hexadecimal characters of the stable patch ID. The required workflow reads the target's approval from the pinned gateway-checks commit and compares the full ID.
 
 ```json
 {
