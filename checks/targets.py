@@ -17,14 +17,20 @@ PROTECTED_DEFAULTS = (
     '**/pyproject.toml', '**/*.dist-info/**', '**/*.egg-info/**',
     '.github/**', '**/CODEOWNERS',
 )
+UV_PROTECTED_DEFAULTS = ('**/uv.lock', '**/uv.toml', '**/.python-version', '**/.python-versions')
 CONFIG_KEYS = {
-    'test': {'command', 'paths', 'helper_dirs', 'plugins', 'ini_options', 'packages'},
+    'test': {'command', 'paths', 'helper_dirs', 'plugins', 'ini_options', 'packages', 'uv'},
     'protected': {'paths', 'deploy'},
     'runner': {'label'},
     'approvals': {'dir'},
 }
 INI_KEYS = {'asyncio_mode', 'markers', 'filterwarnings', 'pythonpath', 'testpaths'}
-PACKAGE_KEYS = {'testpaths', 'pythonpath', 'markers', 'timeout', 'timeout_method', 'deselect', 'plugins'}
+PACKAGE_KEYS = {
+    'testpaths', 'pythonpath', 'markers', 'timeout', 'timeout_method', 'deselect', 'plugins',
+    'uv_package', 'uv_extras', 'uv_groups', 'uv_project',
+}
+UV_KEYS = {'enabled', 'bin', 'cache_dir', 'python'}
+UV_NAME = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?')
 
 
 class TargetConfigError(ValueError):
@@ -36,6 +42,17 @@ class PackageSettings:
     ini_options: dict[str, str | tuple[str, ...]]
     deselect: tuple[str, ...]
     plugins: tuple[str, ...]
+    uv_package: str
+    uv_extras: tuple[str, ...]
+    uv_groups: tuple[str, ...]
+    uv_project: str
+
+
+@dataclass(frozen=True)
+class UvSettings:
+    bin: Path
+    cache_dir: Path
+    python: Path
 
 
 @dataclass(frozen=True)
@@ -50,6 +67,7 @@ class Target:
     plugins: tuple[str, ...]
     ini_options: dict[str, str | tuple[str, ...]]
     packages: dict[str, PackageSettings] | None = None
+    uv: UvSettings | None = None
 
     def is_protected(self, path):
         if any(matches_path(path, pattern) for pattern in self.protected_defaults + self.protected_paths):
@@ -99,6 +117,10 @@ def valid_package_path(value):
         valid_ini_line(value) and '\\' not in value and not PureWindowsPath(value).drive
         and not Path(value).is_absolute() and '..' not in Path(value).parts
     )
+
+
+def valid_uv_name(value):
+    return isinstance(value, str) and UV_NAME.fullmatch(value) is not None
 
 
 def pytest_plugins(repo, field, plugins):
@@ -178,8 +200,45 @@ def pytest_packages(repo, packages):
         ):
             raise TargetConfigError(f'{repo}: {field}.deselect must be a list of package-relative node IDs')
         plugins = pytest_plugins(repo, f'{field}.plugins', table.get('plugins', []))
-        result[name] = PackageSettings(options, tuple(deselect), plugins)
+
+        uv_package = table.get('uv_package', name)
+        if not valid_uv_name(uv_package):
+            raise TargetConfigError(f'{repo}: {field}.uv_package must be a project name')
+        uv_project = table.get('uv_project', 'workspace')
+        if uv_project not in ('workspace', 'standalone'):
+            raise TargetConfigError(f'{repo}: {field}.uv_project must be workspace or standalone')
+        uv_lists = {}
+        for key in ('uv_extras', 'uv_groups'):
+            value = table.get(key, [])
+            if not isinstance(value, list) or not all(valid_uv_name(item) for item in value):
+                raise TargetConfigError(f'{repo}: {field}.{key} must be a list of names')
+            uv_lists[key] = tuple(value)
+        result[name] = PackageSettings(
+            options, tuple(deselect), plugins, uv_package=uv_package,
+            uv_project=uv_project, **uv_lists,
+        )
     return result
+
+
+def pytest_uv(repo, table):
+    if not isinstance(table, dict):
+        raise TargetConfigError(f'{repo}: test.uv must be a table')
+    if unknown := table.keys() - UV_KEYS:
+        raise TargetConfigError(f'{repo}: unsupported test.uv keys: {sorted(unknown)!r}')
+    enabled = table.get('enabled', False)
+    if type(enabled) is not bool:
+        raise TargetConfigError(f'{repo}: test.uv.enabled must be a boolean')
+    paths = {}
+    for key in ('bin', 'cache_dir', 'python'):
+        if key not in table:
+            if enabled:
+                raise TargetConfigError(f'{repo}: test.uv.{key} is required when test.uv is enabled')
+            continue
+        value = table[key]
+        if not valid_ini_line(value) or not Path(value).is_absolute():
+            raise TargetConfigError(f'{repo}: test.uv.{key} must be an absolute path')
+        paths[key] = Path(value)
+    return UvSettings(**paths) if enabled else None
 
 
 def load_target(repo):
@@ -234,16 +293,23 @@ def load_target(repo):
     plugins = pytest_plugins(repo, 'test.plugins', test.get('plugins', []))
     ini_options = pytest_ini_options(repo, test.get('ini_options', {}))
     packages = pytest_packages(repo, test['packages']) if 'packages' in test else None
+    uv = pytest_uv(repo, test.get('uv', {}))
+    if uv is not None and not packages:
+        raise TargetConfigError(f'{repo}: test.uv requires a nonempty test.packages table')
     if not isinstance(label, str) or not label.strip():
         raise TargetConfigError(f'{repo}: runner.label must be a nonempty string')
     expected_dir = 'approvals' if repo.lower() == SANDBOX_REPO else f'approvals/{key}'
     if approvals_dir not in (expected_dir, expected_dir + '/'):
         raise TargetConfigError(f'{repo}: approvals.dir must be {expected_dir!r}')
 
+    protected_defaults = PROTECTED_DEFAULTS + tuple(deploy)
+    if uv is not None:
+        protected_defaults += UV_PROTECTED_DEFAULTS
     return Target(
         command=tuple(argv), test_paths=tuple(test_paths or ()), protected_paths=tuple(protected_paths),
-        runner_label=label, approvals_dir=expected_dir, protected_defaults=PROTECTED_DEFAULTS + tuple(deploy),
+        runner_label=label, approvals_dir=expected_dir, protected_defaults=protected_defaults,
         test_helper_dirs=tuple(helper_dirs), plugins=plugins, ini_options=ini_options, packages=packages,
+        uv=uv,
     )
 
 
@@ -256,3 +322,4 @@ if __name__ == '__main__':
     except TargetConfigError as exc:
         print(f'Gateway target: {exc}', file=sys.stderr)
         raise SystemExit(1)
+

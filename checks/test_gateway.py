@@ -1,12 +1,15 @@
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from importlib.util import find_spec
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,20 +18,25 @@ import unittest
 from unittest.mock import patch
 
 from .suite_compare import new_reds
-from .targets import CHECKS_ROOT, TargetConfigError, load_target, matches_path
+from .targets import CHECKS_ROOT, TargetConfigError, UvSettings, load_target, matches_path
 from .test_edits import (
     REPO, approval_matches, in_checkout, is_test_path, main as analyse_main, pull_for_patch,
     repo_approval_matches, rollback_approved,
 )
 from .first_use import _classify_first_use, _new_red_first_use_tests
 from .pair import main as pair_main, run_suite, selected_test_files, test_command, test_count_drops, test_counts
+from .pair import PackageTimeout
 from .pytest_junit import (
-    configure_environment, group_test_files, package_source_paths, pytest_argv, pytest_settings,
+    configure_environment, group_test_files, main as pytest_main, package_source_paths, pytest_argv, pytest_settings,
     reject_package_metadata, runner_plugins, selected_files, validate_collection, write_ini,
 )
 
 
 SOV_REPO = 'sovereignworks/sov'
+
+
+def legacy_sov_target():
+    return patch('checks.pair.load_target', return_value=replace(load_target(SOV_REPO), uv=None))
 
 
 class TargetRepos(unittest.TestCase):
@@ -76,6 +84,22 @@ class TargetRepos(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertTrue(config.is_protected(path))
+
+    def test_uv_defaults_apply_without_custom_protected_paths(self):
+        config = self.example_config(
+            extra='[test.packages.demo]\n'
+                  '[test.uv]\n'
+                  'enabled = true\n'
+                  'bin = "/trusted/uv"\n'
+                  'cache_dir = "/trusted/cache"\n'
+                  'python = "/trusted/python3"\n',
+        )
+        legacy = self.example_config()
+        for filename in ('uv.lock', 'uv.toml', '.python-version', '.python-versions'):
+            for path in (filename, f'packages/demo/{filename}'):
+                with self.subTest(path=path):
+                    self.assertTrue(config.is_protected(path))
+                    self.assertFalse(legacy.is_protected(path))
 
     def test_config_cannot_disable_defaults(self):
         for field in ('inherit_defaults = false', 'disable_defaults = true'):
@@ -128,6 +152,59 @@ class TargetRepos(unittest.TestCase):
     def test_unknown_package_key_is_refused(self):
         with self.assertRaisesRegex(TargetConfigError, r'unsupported test\.packages\.demo keys.*addopts'):
             self.example_config(extra='[test.packages.demo]\naddopts = "-p untrusted"\n')
+
+    def test_unknown_uv_keys_are_refused(self):
+        for table, key in (('test.uv', 'no_sync'), ('test.packages.demo', 'uv_command')):
+            with self.subTest(table=table, key=key):
+                with self.assertRaisesRegex(TargetConfigError, rf'unsupported {re.escape(table)} keys.*{key}'):
+                    self.example_config(extra=f'[{table}]\n{key} = true\n')
+
+    def test_uv_settings_are_validated(self):
+        for table, setting in (
+            ('test.uv', 'enabled = "true"'),
+            ('test.uv', 'bin = "uv"'),
+            ('test.uv', 'cache_dir = "cache"'),
+            ('test.uv', 'python = "python3"'),
+            ('test.packages.demo', 'uv_package = ["demo"]'),
+            ('test.packages.demo', 'uv_extras = "dev"'),
+            ('test.packages.demo', 'uv_groups = [true]'),
+            ('test.packages.demo', 'uv_project = "other"'),
+        ):
+            with self.subTest(setting=setting):
+                with self.assertRaisesRegex(TargetConfigError, setting.split()[0]):
+                    self.example_config(extra=f'[{table}]\n{setting}\n')
+
+    def test_enabled_uv_requires_all_trusted_paths(self):
+        fields = {
+            'bin': 'bin = "/trusted/uv"\n',
+            'cache_dir': 'cache_dir = "/trusted/cache"\n',
+            'python': 'python = "/trusted/python3"\n',
+        }
+        for field in fields:
+            with self.subTest(field=field):
+                extra = '[test.packages.demo]\n[test.uv]\nenabled = true\n'
+                extra += ''.join(value for key, value in fields.items() if key != field)
+                with self.assertRaisesRegex(TargetConfigError, rf'test\.uv\.{field} is required'):
+                    self.example_config(extra=extra)
+
+    def test_default_uv_package_name_is_validated(self):
+        with self.assertRaisesRegex(TargetConfigError, r'test\.packages\.bad name\.uv_package'):
+            self.example_config(extra='[test.packages."bad name"]\n')
+
+    def test_sov_uv_uses_trusted_package_settings(self):
+        config = load_target(SOV_REPO)
+        self.assertEqual(config.uv, UvSettings(
+            Path('/usr/local/bin/uv'), Path('/opt/gateway/uv-cache'), Path('/usr/bin/python3'),
+        ))
+        self.assertEqual(len(config.packages), 20)
+        packages = {'sov-works': 'sovereignworks', 'sov-works-site': 'sov-common'}
+        extras = {'sov-qual': ('test',), 'sov-works': ('test',)}
+        for name, settings in config.packages.items():
+            with self.subTest(package=name):
+                self.assertEqual(settings.uv_project, 'workspace')
+                self.assertEqual(settings.uv_package, packages.get(name, name))
+                self.assertEqual(settings.uv_extras, extras.get(name, ('dev',)))
+                self.assertEqual(settings.uv_groups, ('dev',) if name in ('sov-log', 'sov-secrets') else ())
 
     def test_package_ini_uses_trusted_settings_and_repo_defaults(self):
         config = self.example_config(
@@ -233,6 +310,7 @@ class TargetRepos(unittest.TestCase):
         self.assertEqual(config.protected_paths, ())
         self.assertEqual(config.approvals_dir, 'approvals')
         self.assertIsNone(config.packages)
+        self.assertIsNone(config.uv)
 
 
 class TestEdits(unittest.TestCase):
@@ -251,6 +329,8 @@ class TestEdits(unittest.TestCase):
             'migrations/0001.sql',
             'packages/example/db/migrations/nested/0001.sql',
             'packages/x/tests/nested/fixtures.json',
+            'uv.lock',
+            'packages/sov-works/uv.lock',
         ):
             with self.subTest(path=path):
                 self.assertTrue(config.is_protected(path))
@@ -267,6 +347,10 @@ class TestEdits(unittest.TestCase):
             conftest, 'pyproject.toml', 'packages/x/demo.dist-info/entry_points.txt',
             'packages/x/demo.egg-info/PKG-INFO', 'CODEOWNERS', 'deploy/apply.py',
             'packages/sov-ops/apply.py', 'packages/x/tests/helper.py',
+            'uv.lock', 'packages/sov-works/uv.lock',
+            'uv.toml', 'packages/x/uv.toml',
+            '.python-version', 'packages/x/.python-version',
+            '.python-versions', 'packages/x/.python-versions',
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory).resolve()
@@ -305,7 +389,7 @@ class TestEdits(unittest.TestCase):
                         self.assertFalse(output.exists())
                         if name == conftest:
                             approval = scratch / load_target(SOV_REPO).approvals_dir / f'{patch_id[:16]}.json'
-                            approval.parent.mkdir(parents=True)
+                            approval.parent.mkdir(parents=True, exist_ok=True)
                             approval.write_text(json.dumps({'patch_id': patch_id}), encoding='utf-8')
                             with redirect_stdout(io.StringIO()):
                                 self.assertEqual(analyse_main(root, base, head), 0)
@@ -368,6 +452,34 @@ class PytestAdapter(unittest.TestCase):
         env = {'PYTEST_ADDOPTS': '--untrusted-option', 'PYTEST_PLUGINS': 'untrusted', 'PATH': '/bin'}
         configure_environment(env)
         self.assertEqual(env, {'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PATH': '/bin'})
+
+    def test_uv_adapter_enters_the_explicit_package_before_selecting_tests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / 'packages/sov-agent'
+            package.mkdir(parents=True)
+            env = {
+                'GATEWAY_TARGET_REPO': SOV_REPO, 'GATEWAY_CHECKOUT_ROOT': str(root),
+                'GATEWAY_PYTEST_PACKAGE_DIR': str(package), 'UV_PROJECT_ENVIRONMENT': sys.prefix,
+            }
+
+            def check_cwd(checkout, selection):
+                self.assertEqual(checkout, root)
+                self.assertEqual(Path.cwd(), package)
+                raise RuntimeError('selection reached')
+
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                with patch.dict(os.environ, env, clear=True), \
+                        patch('checks.pytest_junit.selected_files', side_effect=check_cwd):
+                    with self.assertRaisesRegex(RuntimeError, 'selection reached'):
+                        pytest_main('0:nonce')
+                    with patch.dict(os.environ, {'UV_PROJECT_ENVIRONMENT': str(root / 'other-venv')}):
+                        with self.assertRaisesRegex(RuntimeError, 'requires the uv project environment'):
+                            pytest_main('0:nonce')
+            finally:
+                os.chdir(previous)
 
     def test_configured_runner_plugin_is_passed_as_p(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -543,7 +655,7 @@ class SuiteComparison(unittest.TestCase):
         'requires Linux, pytest, and the SOV-configured pytest-timeout plugin',
     )
     def test_sov_command_runs_only_selected_files(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with legacy_sov_target(), tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             root = scratch / 'target'
             selected = 'packages/example/tests/test_selected.py'
@@ -579,7 +691,7 @@ class SuiteComparison(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
     def test_package_processes_share_the_side_timeout(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with legacy_sov_target(), tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory).resolve()
             root = scratch / 'target'
             paths = ['packages/a/tests/test_sample.py', 'packages/b/tests/test_sample.py']
@@ -607,7 +719,7 @@ class SuiteComparison(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
     def test_package_timeouts_report_context_without_writing_xml(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with legacy_sov_target(), tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory).resolve()
             root = scratch / 'head'
             paths = ['packages/a/tests/test_sample.py', 'packages/b/tests/test_sample.py']
@@ -644,7 +756,7 @@ class SuiteComparison(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
     def test_pair_returns_failure_for_a_package_timeout(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with legacy_sov_target(), tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory).resolve()
             base, head = scratch / 'base', scratch / 'head'
             name = 'packages/a/tests/test_sample.py'
@@ -729,6 +841,140 @@ class SuiteComparison(unittest.TestCase):
                     self.assertEqual(pair_main(base, head, repo, 'a' * 40, 'b' * 40, ''), 1)
 
 
+@unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
+class OfflineUv(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.scratch / 'head'
+        self.bin = self.scratch / 'uv'
+        self.bin.touch()
+        self.bin.chmod(0o700)
+        self.cache = self.scratch / 'uv-cache'
+        self.cache.mkdir()
+        self.python = Path(sys.executable)
+        self.config = replace(load_target(SOV_REPO), uv=UvSettings(self.bin, self.cache, self.python))
+        self.enterContext(patch('checks.pair.load_target', return_value=self.config))
+        self.paths = {}
+        for name in ('sov-agent', 'sov-qual', 'sov-works'):
+            relative = f'packages/{name}/tests/test_sample.py'
+            path = self.root / relative
+            path.parent.mkdir(parents=True)
+            path.touch()
+            self.paths[name] = relative
+        (self.root / 'pyproject.toml').touch()
+        (self.root / 'uv.lock').touch()
+
+    def test_uv_argv_environment_and_working_directories(self):
+        variants = (
+            ('sov-agent', self.root, ['--package', 'sov-agent', '--extra', 'dev']),
+            ('sov-qual', self.root, ['--package', 'sov-qual', '--extra', 'test']),
+            ('sov-works', self.root, ['--package', 'sovereignworks', '--extra', 'test']),
+        )
+        for name, cwd, flags in variants:
+            with self.subTest(package=name), patch('checks.pair.subprocess.Popen') as popen, \
+                    patch.dict(os.environ, {'UV_NO_SYNC': '1', 'UV_CACHE_DIR': '/ambient-cache'}):
+                path = self.paths[name]
+                xml = self.scratch / f'{name}.xml'
+
+                def complete(*, timeout):
+                    argv, = popen.call_args.args
+                    fd, = popen.call_args.kwargs['pass_fds']
+                    _, nonce = argv[-1].split(':', 1)
+                    record = {'nonce': nonce, 'cases': [
+                        {'file': path, 'classname': 'sample', 'name': 'test_sample', 'outcomes': []},
+                    ]}
+                    os.write(fd, json.dumps(record).encode())
+                    return 0
+
+                popen.return_value.__enter__.return_value.wait.side_effect = complete
+                self.assertEqual(run_suite(self.root, xml, self.config.command, [path], repo=SOV_REPO), set())
+                popen.assert_called_once()
+                argv, = popen.call_args.args
+                self.assertEqual(argv[:-1], [
+                    str(self.bin), 'run', '--offline', '--frozen', '--no-config', '--no-default-groups',
+                    '--python', str(self.python), *flags, '--', 'python', '-I', '-B',
+                    str(CHECKS_ROOT / 'checks/pytest_junit.py'),
+                ])
+                self.assertEqual(popen.call_args.kwargs['cwd'], cwd)
+                env = popen.call_args.kwargs['env']
+                self.assertEqual(env['GATEWAY_PYTEST_PACKAGE_DIR'], str(self.root / 'packages' / name))
+                self.assertEqual(env['GATEWAY_SELECTED_TESTS'], json.dumps([path]))
+                self.assertEqual(env['UV_OFFLINE'], '1')
+                self.assertEqual(env['UV_CACHE_DIR'], str(self.cache))
+                self.assertEqual(env['UV_PYTHON'], str(self.python))
+                self.assertEqual(env['UV_PYTHON_DOWNLOADS'], 'never')
+                self.assertEqual(env['UV_NO_CONFIG'], '1')
+                self.assertEqual(env['UV_PYTHON_PREFERENCE'], 'only-system')
+                self.assertNotIn('UV_NO_SYNC', env)
+                self.assertFalse(Path(env['UV_PROJECT_ENVIRONMENT']).is_relative_to(self.root))
+                self.assertEqual(test_counts(xml), Counter({path: 1}))
+
+    def test_missing_uv_binary_fails_before_launch(self):
+        self.bin.unlink()
+        xml = self.scratch / 'missing-bin.xml'
+        with patch('checks.pair.subprocess.Popen') as popen, patch('checks.pair.subprocess.run') as run:
+            with self.assertRaisesRegex(RuntimeError, r'head: package sov-agent: uv binary missing'):
+                run_suite(self.root, xml, self.config.command, [self.paths['sov-agent']], repo=SOV_REPO)
+        popen.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(xml.exists())
+
+    def test_missing_uv_cache_fails_before_launch(self):
+        self.cache.rmdir()
+        xml = self.scratch / 'missing-cache.xml'
+        with patch('checks.pair.subprocess.Popen') as popen, patch('checks.pair.subprocess.run') as run:
+            with self.assertRaisesRegex(RuntimeError, r'head: package sov-qual: uv cache directory missing'):
+                run_suite(self.root, xml, self.config.command, [self.paths['sov-qual']], repo=SOV_REPO)
+        popen.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(xml.exists())
+
+    def test_standalone_requires_its_own_lockfile(self):
+        package = self.root / 'packages/demo'
+        path = 'packages/demo/tests/test_sample.py'
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).touch()
+        (package / 'pyproject.toml').touch()
+        settings = replace(
+            self.config.packages['sov-works'], uv_package='demo', uv_extras=(), uv_project='standalone',
+        )
+        config = replace(self.config, packages={**self.config.packages, 'demo': settings})
+        xml = self.scratch / 'missing-lock.xml'
+        with patch('checks.pair.load_target', return_value=config), \
+                patch('checks.pair.subprocess.Popen') as popen:
+            with self.assertRaisesRegex(RuntimeError, r'package demo: uv project file missing: .*uv\.lock'):
+                run_suite(self.root, xml, config.command, [path], repo=SOV_REPO)
+        popen.assert_not_called()
+        self.assertFalse(xml.exists())
+
+    def test_uv_startup_exit_without_a_stream_fails_without_fallback(self):
+        xml = self.scratch / 'startup.xml'
+        with patch('checks.pair.subprocess.Popen') as popen, patch('checks.pair.subprocess.run') as run:
+            popen.return_value.__enter__.return_value.wait.return_value = 2
+            with self.assertRaisesRegex(RuntimeError, r'package sov-qual: .*no usable result stream \(exit 2\)'):
+                run_suite(self.root, xml, self.config.command, [self.paths['sov-qual']], repo=SOV_REPO)
+        popen.assert_called_once()
+        run.assert_not_called()
+        self.assertFalse(xml.exists())
+
+    def test_uv_timeout_kills_the_process_group_and_reports_the_package(self):
+        xml = self.scratch / 'timeout.xml'
+        with patch('checks.pair.monotonic', side_effect=[10, 11, 910]), \
+                patch('checks.pair.subprocess.Popen') as popen, patch('checks.pair.os.killpg') as killpg:
+            process = popen.return_value.__enter__.return_value
+            process.pid = 123
+            process.wait.side_effect = subprocess.TimeoutExpired(['uv'], 899)
+            with self.assertRaises(PackageTimeout) as error:
+                run_suite(self.root, xml, self.config.command, [self.paths['sov-agent']], repo=SOV_REPO)
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        process.wait.assert_called_once_with(timeout=899)
+        killpg.assert_called_once_with(123, signal.SIGKILL)
+        self.assertEqual(str(error.exception), (
+            'head: package sov-agent timed out (side cap 900 s, 900 s used; 0 of 1 packages done): FAILED'
+        ))
+        self.assertFalse(xml.exists())
+
+
 class FirstUseWorkflow(unittest.TestCase):
     def test_caller_and_reusable_workflow_use_the_reviewed_pin(self):
         root = Path(__file__).resolve().parents[1]
@@ -746,3 +992,4 @@ class FirstUseWorkflow(unittest.TestCase):
             value = next(line.split(':', 1)[1].strip().strip("'") for line in lines
                          if line.strip().startswith('checks_sha:'))
             self.assertEqual(ref, value)
+
