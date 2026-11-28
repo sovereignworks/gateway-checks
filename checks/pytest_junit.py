@@ -69,21 +69,6 @@ def package_source_paths(root):
     return paths
 
 
-def raise_scan_error(error):
-    raise error
-
-
-def reject_package_metadata(paths):
-    suffixes = ('.dist-info', '.egg-info')
-    for directory in paths:
-        if directory.name.endswith(suffixes):
-            raise ValueError(f'pytest source path contains package metadata: {directory}')
-        for current, dirs, _ in os.walk(directory, onerror=raise_scan_error):
-            for name in dirs:
-                if name.endswith(suffixes):
-                    raise ValueError(f'pytest source path contains package metadata: {Path(current) / name}')
-
-
 def reject_checkout_plugin(root, name, spec):
     if spec is not None:
         paths = [spec.origin, *(spec.submodule_search_locations or ())]
@@ -257,7 +242,6 @@ def main(sink):
     if pytest_root != root:
         source_paths.sort(key=lambda path: not path.is_relative_to(pytest_root))
     options, python_paths, names, deselect = pytest_settings(config, root, pytest_root)
-    reject_package_metadata(source_paths)
 
     import pytest
 
@@ -273,6 +257,13 @@ def main(sink):
         with os.fdopen(int(fd), 'w', encoding='utf-8') as stream:
             json.dump({'nonce': nonce, 'cases': list(plugin.cases.values())}, stream)
     return int(result)
+
+
+def __getattr__(name):
+    if name == 'reject_package_metadata':
+        from checks.pair import reject_package_metadata
+        return reject_package_metadata
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 if __name__ == '__main__':
