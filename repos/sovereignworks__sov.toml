@@ -9,7 +9,7 @@ paths = [
 ]
 helper_dirs = ["packages/*/tests", "packages/sov-jobs/sov_jobs/tests"]
 no_test_paths = ["**/*.md", "docs/**"]
-plugins = ["pytest_timeout"]
+plugins = []
 
 [test.uv]
 enabled = true
@@ -34,6 +34,7 @@ markers = [
 uv_extras = ["dev"]
 timeout = 300
 timeout_method = "thread"
+plugins = ["pytest_timeout"]
 
 [test.packages."sov-apps"]
 uv_extras = ["dev"]
@@ -144,3 +145,4 @@ label = "gateway"
 
 [approvals]
 dir = "approvals/sovereignworks__sov"
+
