@@ -8,7 +8,7 @@ Add `repos/<owner>__<name>.toml` in a reviewed PR to this repository and include
 
 - `test.command` is an argv array with exactly one `{junit}` placeholder for the Gateway result stream. Use `{checks}` to reference a test adapter in the pinned checks checkout.
 - `test.plugins` lists the Python modules to load from the runner environment with `-p`. The pytest adapter disables plugin autoloading and clears `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`.
-- `test.ini_options` supplies `asyncio_mode`, `markers`, `filterwarnings`, and `pythonpath` for a temporary pytest INI. Relative `pythonpath` entries are relative to the target checkout. Gateway ignores `testpaths` and refuses other keys.
+- `test.ini_options` supplies `asyncio_mode`, `markers`, `filterwarnings`, and `pythonpath` for a temporary pytest INI. Relative `pythonpath` entries are relative to the target checkout. Gateway ignores repo-level `testpaths` and refuses other keys.
 - `test.paths` selects the test files when the command expects an explicit selection. Pair matches these globs against the files tracked at each checked SHA and passes that revision's list as JSON in `GATEWAY_SELECTED_TESTS`. An empty selection fails the check.
 - `protected.paths` lists additional repository-relative globs that require approval. Use `*` within a path component and `**` to match zero or more components.
 - `runner.label` records the repository's required runner label. The workflow currently dispatches jobs to `[self-hosted, gateway]`.
@@ -16,7 +16,9 @@ Add `repos/<owner>__<name>.toml` in a reviewed PR to this repository and include
 
 The trusted per-repo TOML in gateway-checks holds `test.command`, `test.plugins`, and `test.ini_options`. These settings are protected as long as agents cannot push to gateway-checks. The workflow loads its check scripts, path rules, and approvals from the same pinned checks checkout. It uses the target checkout for the code and tests under evaluation.
 
-The Gateway runner needs Python 3.11 or newer. For `sovereignworks/sov`, it also needs pytest and the sov test dependencies already installed for `python3`. Each base and candidate invocation has up to 900 seconds. The check runs the selected files from `packages/*/tests` and performs no installs.
+Pytest monorepos can opt into one process per selected package with `[test.packages."<name>"]` in the trusted TOML, where `<name>` is a directory under `packages/`. Pair starts pytest in that directory with a generated INI. Packages inherit repo-wide settings and default to `testpaths = ["tests"]`. The package table can override `testpaths`, `pythonpath`, `markers`, `timeout`, and `timeout_method`, and can supply package-relative `deselect` node IDs and additional runner `plugins`. Package `testpaths` and `pythonpath` entries are relative to the package directory. `test.paths` still determines the explicit file selection. Pair validates and merges the package results into one JUnit report for each side.
+
+The Gateway runner needs Python 3.11 or newer. For `sovereignworks/sov`, it also needs pytest, pytest-timeout, and the sov test dependencies already installed for `python3`. Each base and candidate side has up to 900 seconds across all packages. The check runs the selected files from `packages/*/tests` and `packages/sov-jobs/sov_jobs/tests` and performs no installs.
 
 ## Protected defaults
 

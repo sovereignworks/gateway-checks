@@ -7,18 +7,25 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import xml.etree.ElementTree as ET
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from checks.pytest_junit import group_test_files, validate_selected_files
 from checks.suite_compare import report
 from checks.targets import TargetConfigError, load_target, matches_path
 from checks.test_edits import in_checkout
 
 
 CHECKS = Path(__file__).resolve().parent
+SIDE_TIMEOUT = 900
 RESULT_LIMIT = 32 * 1024 * 1024
 INVALID_XML = re.compile(r'[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]')
+
+
+class PackageTimeout(RuntimeError):
+    pass
 
 
 def qualified_repo(repo):
@@ -44,14 +51,14 @@ def selected_test_files(root, sha, patterns):
     return selected
 
 
-def write_junit(payload, nonce, root, xml, returncode):
+def junit_cases(payload, nonce, root, returncode, selected=None):
     record = json.loads(payload)
     if not isinstance(record, dict) or record.get('nonce') != nonce:
         raise ValueError('invalid result stream nonce')
     cases = record.get('cases')
     if not isinstance(cases, list) or not cases:
         raise ValueError('result stream contains no test cases')
-    suite = ET.Element('testsuite', name='unittest', tests=str(len(cases)))
+    elements = []
     red = False
     for case in cases:
         if not isinstance(case, dict):
@@ -63,12 +70,14 @@ def write_junit(payload, nonce, root, xml, returncode):
         path = Path(attributes['file'])
         if (path.is_absolute() or '..' in path.parts or path.suffix != '.py' or
                 path.as_posix() != attributes['file'] or
-                not (root / path).resolve().is_relative_to(root)):
+                not (root / path).resolve().is_relative_to(root) or
+                (selected is not None and attributes['file'] not in selected)):
             raise ValueError('invalid testcase source')
         outcomes = case.get('outcomes')
         if not isinstance(outcomes, list):
             raise ValueError('invalid testcase outcomes')
-        element = ET.SubElement(suite, 'testcase', attributes)
+        element = ET.Element('testcase', attributes)
+        elements.append(element)
         for outcome in outcomes:
             if (not isinstance(outcome, list) or len(outcome) != 2 or
                     outcome[0] not in ('error', 'failure', 'skipped') or
@@ -79,37 +88,78 @@ def write_junit(payload, nonce, root, xml, returncode):
             ET.SubElement(element, kind).text = INVALID_XML.sub('\ufffd', detail)
     if returncode not in (0, 1, 2) or bool(returncode) != red:
         raise RuntimeError('result stream does not account for the test command exit status')
-    with xml.open('xb') as output:
-        ET.ElementTree(suite).write(output, encoding='utf-8', xml_declaration=True)
+    return elements
 
 
-def run_suite(root, xml, command, selected=None, *, repo=None):
-    root = root.resolve()
-    xml = xml.resolve()
-    env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
-    if selected is not None:
-        env['GATEWAY_SELECTED_TESTS'] = json.dumps(selected)
-    if repo is not None:
-        env['GATEWAY_TARGET_REPO'] = repo
+def run_command(cwd, xml, command, env, deadline, limit):
     with tempfile.TemporaryDirectory(prefix='gateway-child-') as child_directory:
-        env.update(HOME=child_directory, TMPDIR=child_directory, PYTHONDONTWRITEBYTECODE='1')
-        if xml.is_relative_to(root) or xml.is_relative_to(Path(child_directory)):
+        env = dict(env, HOME=child_directory, TMPDIR=child_directory, PYTHONDONTWRITEBYTECODE='1')
+        if xml.is_relative_to(Path(child_directory)):
             raise ValueError('JUnit path must be outside the child directories')
         nonce = secrets.token_hex(32)
         fd = os.memfd_create(f'gateway-results-{nonce}', os.MFD_CLOEXEC)
         try:
             sink = f'{fd}:{nonce}'
             argv = [arg.replace('{checks}', str(CHECKS)).replace('{junit}', sink) for arg in command]
-            result = subprocess.run(argv, cwd=root, env=env, pass_fds=(fd,), timeout=900,
+            timeout = SIDE_TIMEOUT if deadline is None else deadline - monotonic()
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(argv, SIDE_TIMEOUT)
+            result = subprocess.run(argv, cwd=cwd, env=env, pass_fds=(fd,), timeout=timeout,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if os.fstat(fd).st_size > RESULT_LIMIT:
+            if os.fstat(fd).st_size > limit:
                 raise ValueError('result stream exceeds the size limit')
-            payload = os.pread(fd, RESULT_LIMIT + 1, 0)
+            payload = os.pread(fd, limit + 1, 0)
         finally:
             os.close(fd)
-    if not payload or len(payload) > RESULT_LIMIT:
-        raise RuntimeError(f'{root.name}: test command produced no usable result stream (exit {result.returncode})')
-    write_junit(payload, nonce, root, xml, result.returncode)
+    if not payload or len(payload) > limit:
+        raise RuntimeError(f'{cwd.name}: test command produced no usable result stream (exit {result.returncode})')
+    return payload, nonce, result.returncode
+
+
+def run_suite(root, xml, command, selected=None, *, repo=None):
+    root = root.resolve()
+    xml = xml.resolve()
+    if xml.is_relative_to(root):
+        raise ValueError('JUnit path must be outside the child directories')
+    env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
+    config = None
+    if repo is not None:
+        repo = qualified_repo(repo)
+        config = load_target(repo)
+        env['GATEWAY_TARGET_REPO'] = repo
+
+    grouped = config is not None and config.packages is not None
+    deadline = None
+    if grouped:
+        deadline = monotonic() + SIDE_TIMEOUT
+        if selected is None:
+            raise RuntimeError(f'{root.name}: no usable result stream without a package test selection')
+        groups = group_test_files(root, validate_selected_files(root, selected))
+        env['GATEWAY_CHECKOUT_ROOT'] = str(root)
+    else:
+        groups = {root: selected}
+
+    suite = ET.Element('testsuite', name='unittest')
+    limit = RESULT_LIMIT
+    for done, (cwd, paths) in enumerate(groups.items()):
+        if paths is not None:
+            env['GATEWAY_SELECTED_TESTS'] = json.dumps(paths)
+        try:
+            payload, nonce, returncode = run_command(cwd, xml, command, env, deadline, limit)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is None:
+                raise
+            elapsed = SIDE_TIMEOUT + (monotonic() - deadline)
+            raise PackageTimeout(
+                f'{root.name}: package {cwd.name} timed out '
+                f'(side cap {SIDE_TIMEOUT} s, {elapsed:.0f} s used; '
+                f'{done} of {len(groups)} packages done): FAILED'
+            ) from exc
+        suite.extend(junit_cases(payload, nonce, root, returncode, set(paths) if grouped else None))
+        limit -= len(payload)
+    suite.set('tests', str(len(suite)))
+    with xml.open('xb') as output:
+        ET.ElementTree(suite).write(output, encoding='utf-8', xml_declaration=True)
     totals, reds = report(xml)
     print(f'{root.name}: {totals}')
     return reds
@@ -133,13 +183,17 @@ def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_n
     approved = bool(approved_patch) and approved_patch == in_checkout(head, base_sha, head_sha)
     base_tests = selected_test_files(base, base_sha, config.test_paths)
     head_tests = selected_test_files(head, head_sha, config.test_paths)
-    with tempfile.TemporaryDirectory(prefix='gateway-pair-') as directory:
-        base_xml = Path(directory) / 'base.xml'
-        head_xml = Path(directory) / 'head.xml'
-        baseline = run_suite(base, base_xml, config.command, base_tests, repo=repo)
-        base_counts = test_counts(base_xml)
-        candidate = run_suite(head, head_xml, config.command, head_tests, repo=repo)
-        head_counts = test_counts(head_xml)
+    try:
+        with tempfile.TemporaryDirectory(prefix='gateway-pair-') as directory:
+            base_xml = Path(directory) / 'base.xml'
+            head_xml = Path(directory) / 'head.xml'
+            baseline = run_suite(base, base_xml, config.command, base_tests, repo=repo)
+            base_counts = test_counts(base_xml)
+            candidate = run_suite(head, head_xml, config.command, head_tests, repo=repo)
+            head_counts = test_counts(head_xml)
+    except PackageTimeout as exc:
+        print(exc, file=sys.stderr)
+        return 2
     drops = test_count_drops(base_counts, head_counts)
     for name in drops:
         status = 'APPROVED TEST COUNT DROP' if approved else 'TEST COUNT DROP'
@@ -159,3 +213,4 @@ if __name__ == '__main__':
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ET.ParseError) as exc:
         print(f'pair failed: {str(exc)!r}', file=sys.stderr)
         raise SystemExit(2)
+

@@ -1,8 +1,103 @@
 [test]
 command = ["python3", "-I", "-B", "{checks}/pytest_junit.py", "{junit}"]
-paths = ["packages/*/tests/**/test_*.py", "packages/*/tests/**/*_test.py"]
-helper_dirs = ["packages/*/tests"]
-plugins = []
+paths = [
+    "packages/*/tests/**/test_*.py",
+    "packages/*/tests/**/*_test.py",
+    "packages/sov-jobs/sov_jobs/tests/**/test_*.py",
+    "packages/sov-jobs/sov_jobs/tests/**/*_test.py",
+]
+helper_dirs = ["packages/*/tests", "packages/sov-jobs/sov_jobs/tests"]
+plugins = ["pytest_timeout"]
+
+[test.packages."sov-agent"]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "serial: requires exclusive test execution",
+    "killproof: real-OS process-tree kill proofs (POSIX; bodies skip on win32)",
+    "docker_isolation: proves the local run_checks runner cannot reach the host (real Docker). Skips without Docker unless SOV_REQUIRE_DOCKER_ISOLATION=1, where it FAILS instead: set that in the CI job that must prove isolation",
+    "real_run_cli: drives provider_doctor._run_cli against a throwaway CLI written into tmp_path (B339); the conftest fake is not installed",
+    "real_vendor_cli: runs a REAL installed vendor CLI (codex/opencode). Off by default: opt in with SOV_AGENT_REAL_CLI_TESTS=1; the child gets a scrubbed env whose USERPROFILE/HOME/APPDATA/LOCALAPPDATA/CODEX_HOME are under tmp_path",
+    "host_memory_gate: opts out of the zero host-memory floors and the injected low sample; the test supplies its own reading",
+]
+
+[test.packages."sov-agile"]
+timeout = 300
+timeout_method = "thread"
+
+[test.packages."sov-apps"]
+
+[test.packages."sov-build"]
+deselect = ["tests/test_qual_docker_live.py::test_qual_live_docker_container_cycle"]
+markers = [
+    "unit: isolated test with a one second budget",
+    "integration: real DB or process test with a ten second budget",
+    "journey: end-to-end test with a sixty second budget",
+    "slow_test(reason): one-line justification for exceeding a test duration budget",
+    "slow: long optional corpus rebuild",
+    "serial: requires exclusive test execution",
+    "plane_fence: exercises the R10 attempt fence against a plane; the autouse fence-disable fixture in tests/conftest.py skips this test",
+    "real_identity: runs against the real merge-queue identity code; the autouse legacy named-actor harness (tests/legacy_identity.py) skips this test",
+]
+
+[test.packages."sov-common"]
+
+[test.packages."sov-console"]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[test.packages."sov-council"]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[test.packages."sov-deploy"]
+
+[test.packages."sov-env"]
+markers = ["journey: end-to-end against real Docker and a real SOV-JOBS (slow)"]
+
+[test.packages."sov-flows"]
+
+[test.packages."sov-jobs"]
+testpaths = ["sov_jobs/tests", "tests"]
+pythonpath = ["."]
+markers = [
+    "network: this test deliberately reaches the outside world (rare; say why in the test)",
+    "postgres: this test opens a postgres store DIRECTLY rather than through the store fixture",
+]
+
+[test.packages."sov-log"]
+
+[test.packages."sov-manual"]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[test.packages."sov-ops"]
+markers = [
+    "serial: requires exclusive test execution",
+    "real_postgres: disposable real PostgreSQL; skipped means never ran",
+]
+
+[test.packages."sov-qual"]
+testpaths = ["tests"]
+
+[test.packages."sov-secrets"]
+testpaths = ["tests"]
+markers = [
+    "native_windows: opt-in synthetic probe of the real Windows Credential Manager",
+    "native_keychain: opt-in journeys against the real macOS Keychain",
+]
+
+[test.packages."sov-src"]
+
+[test.packages."sov-store"]
+testpaths = ["tests"]
+markers = ["containers: needs Docker; starts throwaway sovstore-pg-* and sovstore-minio-* containers"]
+
+[test.packages."sov-works"]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[test.packages."sov-works-site"]
 
 [protected]
 paths = [
