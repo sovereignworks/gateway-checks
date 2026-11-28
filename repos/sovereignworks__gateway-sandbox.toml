@@ -1,0 +1,11 @@
+[test]
+command = ["python3", "-I", "-B", "{checks}/unittest_junit.py", "{junit}"]
+
+[protected]
+paths = []
+
+[runner]
+label = "gateway"
+
+[approvals]
+dir = "approvals"

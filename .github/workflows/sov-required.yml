@@ -1,4 +1,4 @@
-# v0.2 — gateway-sandbox only.
+# v0.3 — loads target configuration from the pinned checks checkout.
 name: sov-required
 run-name: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'rollback' && format('sov-required rollback label PR {0}', github.event.pull_request.number) || format('sov-required {0} {1}', github.event_name, github.ref) }}
 on:
@@ -17,13 +17,12 @@ jobs:
     outputs:
       approved_patch: ${{ steps.approval.outputs.approved_patch }}
     steps:
-      - name: Check test-edit approval
+      - name: Check protected-path and test-edit approvals
         id: approval
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          test "$GITHUB_REPOSITORY" = sovereignworks/gateway-sandbox
           case "$GATEWAY_WORKFLOW_REF" in
             sovereignworks/gateway-checks/.github/workflows/sov-required.yml@*) ;;
             *) echo 'Required workflow provenance could not be verified' >&2; exit 1 ;;
@@ -36,10 +35,11 @@ jobs:
           git init -q "$scratch/checks"
           git -C "$scratch/checks" -c http.extraheader="$auth" fetch --no-tags https://github.com/sovereignworks/gateway-checks "$GATEWAY_WORKFLOW_SHA"
           git -C "$scratch/checks" checkout --detach "$GATEWAY_WORKFLOW_SHA"
+          python3 -I "$scratch/checks/checks/targets.py" "$GITHUB_REPOSITORY"
           git init -q "$scratch/target"
           git -C "$scratch/target" -c http.extraheader="$auth" fetch --no-tags "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA" "$HEAD_SHA" refs/heads/main:refs/remotes/origin/main
           unset auth
-          python3 -I "$scratch/checks/checks/test_edits.py" "$scratch/target" "$scratch/checks/approvals" "$BASE_SHA" "$HEAD_SHA"
+          python3 -I "$scratch/checks/checks/test_edits.py" "$scratch/target" "$BASE_SHA" "$HEAD_SHA"
   pair:
     needs: analyse
     if: always() && !cancelled()
@@ -51,7 +51,6 @@ jobs:
           APPROVED_PATCH: ${{ needs.analyse.outputs.approved_patch }}
         run: |
           set -eu
-          test "$GITHUB_REPOSITORY" = sovereignworks/gateway-sandbox
           case "$GATEWAY_WORKFLOW_REF" in
             sovereignworks/gateway-checks/.github/workflows/sov-required.yml@*) ;;
             *) echo 'Required workflow provenance could not be verified' >&2; exit 1 ;;
@@ -64,6 +63,7 @@ jobs:
           git init -q "$scratch/checks"
           git -C "$scratch/checks" -c http.extraheader="$auth" fetch --no-tags https://github.com/sovereignworks/gateway-checks "$GATEWAY_WORKFLOW_SHA"
           git -C "$scratch/checks" checkout --detach "$GATEWAY_WORKFLOW_SHA"
+          python3 -I "$scratch/checks/checks/targets.py" "$GITHUB_REPOSITORY"
           for tree in base head; do
             sha=$BASE_SHA
             if [ "$tree" = head ]; then sha=$HEAD_SHA; fi
@@ -72,7 +72,7 @@ jobs:
             git -C "$scratch/$tree" checkout --detach "$sha"
           done
           unset auth GH_TOKEN
-          python3 -I "$scratch/checks/checks/pair.py" "$scratch/base" "$scratch/head" "${GITHUB_REPOSITORY##*/}" "$BASE_SHA" "$HEAD_SHA" "$APPROVED_PATCH"
+          python3 -I "$scratch/checks/checks/pair.py" "$scratch/base" "$scratch/head" "$GITHUB_REPOSITORY" "$BASE_SHA" "$HEAD_SHA" "$APPROVED_PATCH"
   review:
     runs-on: [self-hosted, gateway]
     steps:

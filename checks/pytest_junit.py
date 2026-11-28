@@ -1,0 +1,194 @@
+"""Run selected pytest files and send outcomes to pair's inherited stream."""
+from importlib import import_module
+from importlib.machinery import PathFinder
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import tempfile
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from checks.targets import load_target
+
+
+def selected_files(root, selection):
+    if selection is None:
+        raise ValueError('GATEWAY_SELECTED_TESTS is required')
+    names = json.loads(selection)
+    if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
+        raise ValueError('expected a nonempty list of selected pytest files')
+    for name in names:
+        path = Path(name)
+        if (path.is_absolute() or '..' in path.parts or path.as_posix() != name or
+                '::' in name or path.suffix != '.py' or
+                not (root / path).resolve().is_relative_to(root) or not (root / path).is_file()):
+            raise ValueError(f'invalid selected pytest file: {name!r}')
+    return sorted(set(names))
+
+
+def validate_collection(root, selected, paths):
+    if any(not path.resolve().is_relative_to(root) for path in paths):
+        raise ValueError('pytest collected a file outside the checkout')
+    collected = {path.relative_to(root).as_posix() for path in paths}
+    if not collected.issubset(selected):
+        raise ValueError('pytest collected a file that was not requested')
+
+
+def configure_environment(env):
+    env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+    env.pop('PYTEST_ADDOPTS', None)
+    env.pop('PYTEST_PLUGINS', None)
+
+
+def package_source_paths(root):
+    paths = []
+    for package in sorted(root.glob('packages/*')):
+        for directory in (package / 'src', package):
+            if directory.is_dir() and directory.resolve().is_relative_to(root):
+                paths.append(directory)
+    return paths
+
+
+def raise_scan_error(error):
+    raise error
+
+
+def reject_package_metadata(paths):
+    suffixes = ('.dist-info', '.egg-info')
+    for directory in paths:
+        if directory.name.endswith(suffixes):
+            raise ValueError(f'pytest source path contains package metadata: {directory}')
+        for current, dirs, _ in os.walk(directory, onerror=raise_scan_error):
+            for name in dirs:
+                if name.endswith(suffixes):
+                    raise ValueError(f'pytest source path contains package metadata: {Path(current) / name}')
+
+
+def reject_checkout_plugin(root, name, spec):
+    if spec is not None:
+        paths = [spec.origin, *(spec.submodule_search_locations or ())]
+        if any(path and Path(path).resolve().is_relative_to(root) for path in paths):
+            raise ValueError(f'pytest plugin {name!r} resolves inside the target checkout')
+
+
+def runner_plugins(root, names, source_paths):
+    plugins = []
+    for name in names:
+        search_path = [*(str(path) for path in source_paths), *sys.path]
+        components = name.split('.')
+        for end in range(1, len(components) + 1):
+            module_name = '.'.join(components[:end])
+            # Inspect the future search path without importing a target package.
+            if search_path is not None:
+                candidate = PathFinder.find_spec(module_name, search_path)
+                reject_checkout_plugin(root, name, candidate)
+                search_path = None if candidate is None else candidate.submodule_search_locations
+
+            # Any parent needed by find_spec has already been checked and imported.
+            spec = find_spec(module_name)
+            if spec is None:
+                raise ValueError(f'pytest plugin {name!r} is not importable from the runner')
+            reject_checkout_plugin(root, name, spec)
+            module = import_module(module_name)
+        origin = getattr(module, '__file__', None)
+        if not origin or module.__name__ != name:
+            raise ValueError(f'pytest plugin {name!r} must be a runner module with a file')
+        if Path(origin).resolve().is_relative_to(root):
+            raise ValueError(f'pytest plugin {name!r} resolves inside the target checkout')
+        plugins.append(module)
+    return plugins
+
+
+def write_ini(ini, options, python_paths):
+    with ini.open('x', encoding='utf-8') as stream:
+        print('[pytest]', file=stream)
+        for key, value in options.items():
+            if key == 'pythonpath':
+                print(f"pythonpath = {shlex.join(str(path) for path in python_paths)}", file=stream)
+            elif isinstance(value, str):
+                print(f'{key} = {value}', file=stream)
+            else:
+                print(f'{key} =', file=stream)
+                for line in value:
+                    print(f'    {line}', file=stream)
+
+
+def pytest_argv(root, ini, names, paths):
+    argv = [
+        '-c', str(ini), '--rootdir', str(root), '--confcutdir', str(root),
+        '--import-mode=importlib', '-p', 'no:cacheprovider',
+    ]
+    for name in names:
+        argv.extend(('-p', name))
+    return [*argv, '--', *paths]
+
+
+def stream_plugin(pytest, root, selected, source_paths):
+    class StreamPlugin:
+        def __init__(self):
+            self.cases = {}
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_load_initial_conftests(self):
+            # Register runner plugins before adding checkout sources.
+            sys.path[:0] = [str(path) for path in source_paths]
+
+        def pytest_collection_finish(self, session):
+            try:
+                validate_collection(root, selected, {item.path for item in session.items})
+            except ValueError as exc:
+                raise pytest.UsageError(str(exc)) from exc
+
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(self, item, call):
+            outcome = yield
+            report = outcome.get_result()
+            file = item.path.relative_to(root).as_posix()
+            case = self.cases.setdefault(item.nodeid, {
+                'file': file,
+                'classname': file.removesuffix('.py').replace('/', '.'),
+                'name': item.nodeid.removeprefix(file + '::'),
+                'outcomes': [],
+            })
+            if report.failed:
+                kind = 'failure' if report.when == 'call' else 'error'
+                case['outcomes'].append([kind, report.longreprtext])
+            elif report.skipped:
+                case['outcomes'].append(['skipped', report.longreprtext])
+
+    return StreamPlugin()
+
+
+def main(sink):
+    fd, nonce = sink.split(':', 1)
+    root = Path.cwd().resolve()
+    paths = selected_files(root, os.environ.get('GATEWAY_SELECTED_TESTS'))
+    config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
+    configure_environment(os.environ)
+
+    source_paths = package_source_paths(root)
+    python_paths = [root / path for path in config.ini_options.get('pythonpath', ())]
+    reject_package_metadata(source_paths)
+
+    import pytest
+
+    extra_plugins = runner_plugins(root, config.plugins, [*python_paths, *source_paths])
+    plugin = stream_plugin(pytest, root, set(paths), source_paths)
+    with tempfile.TemporaryDirectory(prefix='gateway-pytest-') as directory:
+        ini = Path(directory) / 'pytest.ini'
+        write_ini(ini, config.ini_options, python_paths)
+        # Register the verified modules before -p can resolve a setuptools entry-point alias.
+        result = pytest.main(pytest_argv(root, ini, config.plugins, paths), plugins=[*extra_plugins, plugin])
+    if result in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
+        with os.fdopen(int(fd), 'w', encoding='utf-8') as stream:
+            json.dump({'nonce': nonce, 'cases': list(plugin.cases.values())}, stream)
+    return int(result)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit('usage: pytest_junit.py FD:NONCE')
+    raise SystemExit(main(sys.argv[1]))

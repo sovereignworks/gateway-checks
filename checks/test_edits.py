@@ -11,16 +11,17 @@ from urllib.request import Request, urlopen
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks.patch_id import patch_id
+from checks.targets import CHECKS_ROOT, SANDBOX_REPO, TargetConfigError, is_test_module, load_target, matches_path
 
 
-REPO = 'sovereignworks/gateway-sandbox'
+REPO = SANDBOX_REPO
 WRITER = 'sov-writer[bot]'
 SHA = re.compile(r'[0-9a-f]{40}')
 QUEUE_REF = re.compile(r'refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9a-f]{40}')
 
 
 def is_test_path(path):
-    return path.startswith('tests/') or re.search(r'(^|/)test_[^/]*\.py$', path) is not None
+    return path.startswith('tests/') or is_test_module(path)
 
 
 def approval_matches(path, expected):
@@ -29,6 +30,11 @@ def approval_matches(path, expected):
     except (OSError, ValueError):
         return False
     return isinstance(record, dict) and record.get('patch_id') == expected
+
+
+def repo_approval_matches(config, expected):
+    path = CHECKS_ROOT / config.approvals_dir / f'{expected[:16]}.json'
+    return path.resolve() == path and approval_matches(path, expected)
 
 
 def in_checkout(target, base, head):
@@ -44,9 +50,9 @@ def git(*args):
     return subprocess.check_output(['git', *args], timeout=300)
 
 
-def rollback_identity(pr):
+def rollback_identity(pr, repo):
     return (pr.get('base', {}).get('ref') == 'main' and
-            (pr.get('base', {}).get('repo') or {}).get('full_name') == REPO and
+            (pr.get('base', {}).get('repo') or {}).get('full_name') == repo and
             (pr.get('user') or {}).get('login') == WRITER and
             (pr.get('user') or {}).get('type') == 'Bot' and
             any(label.get('name') == 'rollback' for label in pr.get('labels', [])))
@@ -61,12 +67,12 @@ def inverse_patch_ids():
         yield patch_id(commit, parents[0])
 
 
-def rollback_approved(pr, expected, reverse_ids):
-    return rollback_identity(pr) and sum(pid == expected for pid in reverse_ids()) == 1
+def rollback_approved(pr, expected, reverse_ids, repo=REPO):
+    return rollback_identity(pr, repo) and sum(pid == expected for pid in reverse_ids()) == 1
 
 
-def queue_pull(number, token):
-    request = Request(f'https://api.github.com/repos/{REPO}/pulls/{number}', headers={
+def queue_pull(number, token, repo):
+    request = Request(f'https://api.github.com/repos/{repo}/pulls/{number}', headers={
         'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
         'User-Agent': 'gateway-checks',
     })
@@ -76,7 +82,7 @@ def queue_pull(number, token):
         return json.load(response)
 
 
-def pull_for_patch(event_name, event, base, head, expected, token):
+def pull_for_patch(event_name, event, base, head, expected, token, repo=REPO):
     if event_name == 'pull_request':
         pr = event.get('pull_request', {})
         return pr if pr.get('base', {}).get('sha') == base and pr.get('head', {}).get('sha') == head else {}
@@ -91,51 +97,65 @@ def pull_for_patch(event_name, event, base, head, expected, token):
     number = int(match[1])
     # Public repositories can expose pull metadata without elevating the job token.
     try:
-        pr = queue_pull(number, None)
+        pr = queue_pull(number, None, repo)
     except URLError:
         if not token:
             raise
-        pr = queue_pull(number, token)
-    if pr.get('number') != number or pr.get('state') != 'open' or not rollback_identity(pr):
+        pr = queue_pull(number, token, repo)
+    if pr.get('number') != number or pr.get('state') != 'open' or not rollback_identity(pr, repo):
         return {}
     pr_head = pr.get('head', {}).get('sha', '')
-    if not SHA.fullmatch(pr_head) or (pr.get('head', {}).get('repo') or {}).get('full_name') != REPO:
+    if not SHA.fullmatch(pr_head) or (pr.get('head', {}).get('repo') or {}).get('full_name') != repo:
         return {}
     auth = base64.b64encode(f'x-access-token:{token}'.encode()).decode() if token else ''
     fetch = ['-c', f'http.extraheader=AUTHORIZATION: basic {auth}'] if token else []
-    git(*fetch, 'fetch', '--no-tags', f'https://github.com/{REPO}', f'refs/pull/{number}/head')
+    git(*fetch, 'fetch', '--no-tags', f'https://github.com/{repo}', f'refs/pull/{number}/head')
     if git('rev-parse', 'FETCH_HEAD').strip().decode('ascii') != pr_head:
         return {}
     fork = git('merge-base', base, pr_head).strip().decode('ascii')
     return pr if patch_id(fork, pr_head) == expected else {}
 
 
-def main(target, approvals, base, head):
-    approvals = Path(approvals).resolve()
+def main(target, base, head):
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    try:
+        config = load_target(repo)
+    except TargetConfigError as exc:
+        print(f'analyse failed: {exc}', file=sys.stderr)
+        return 1
+
     os.chdir(target)
     paths = git('diff', '--name-only', '-z', '--no-renames', base, head, '--')
     changed = [os.fsdecode(path) for path in paths.split(b'\0') if path]
-    tests = [path for path in changed if is_test_path(path)]
     if not changed:
         print('No changed paths')
         return 0
     expected = patch_id(base, head)
-    for path in tests:
-        print(f'Changed test file: {path!r}')
-    if not tests:
+    tests = []
+    protected = []
+    for path in changed:
+        if is_test_path(path) or any(matches_path(path, pattern) for pattern in config.test_paths):
+            tests.append(path)
+            print(f'Changed test file: {path!r}')
+        if config.is_protected(path):
+            protected.append(path)
+            print(f'Changed protected file: {path!r}')
+    if not tests and not protected:
         return 0
-    approved = approval_matches(approvals / f'{expected[:16]}.json', expected)
+
+    approved = repo_approval_matches(config, expected)
     if not approved and os.environ.get('GITHUB_EVENT_PATH'):
         try:
             event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
             pr = pull_for_patch(os.environ.get('GITHUB_EVENT_NAME'), event, base, head, expected,
-                                os.environ.pop('GH_TOKEN', None))
-            approved = rollback_approved(pr, expected, inverse_patch_ids)
+                                os.environ.pop('GH_TOKEN', None), repo)
+            approved = rollback_approved(pr, expected, inverse_patch_ids, repo)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             # Avoid logging commands that contain the workflow token.
             print(f'Rollback verification unavailable ({type(exc).__name__})', file=sys.stderr)
     if not approved:
-        print(f'test edit needs approval for patch {expected}', file=sys.stderr)
+        kind = 'protected edit' if protected else 'test edit'
+        print(f'{kind} needs approval for patch {expected}', file=sys.stderr)
         return 1
     if output := os.environ.get('GITHUB_OUTPUT'):
         with Path(output).open('a', encoding='utf-8') as stream:
