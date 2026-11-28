@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks.patch_id import patch_id
-from checks.targets import CHECKS_ROOT, SANDBOX_REPO, TargetConfigError, load_target, matches_path
+from checks.targets import CHECKS_ROOT, SANDBOX_REPO, TargetConfigError, is_test_module, load_target, matches_path
 
 
 REPO = SANDBOX_REPO
@@ -21,7 +21,7 @@ QUEUE_REF = re.compile(r'refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9
 
 
 def is_test_path(path):
-    return path.startswith('tests/') or re.search(r'(^|/)test_[^/]*\.py$', path) is not None
+    return path.startswith('tests/') or is_test_module(path)
 
 
 def approval_matches(path, expected):
@@ -137,7 +137,7 @@ def main(target, base, head):
         if is_test_path(path) or any(matches_path(path, pattern) for pattern in config.test_paths):
             tests.append(path)
             print(f'Changed test file: {path!r}')
-        if any(matches_path(path, pattern) for pattern in config.protected_paths):
+        if config.is_protected(path):
             protected.append(path)
             print(f'Changed protected file: {path!r}')
     if not tests and not protected:

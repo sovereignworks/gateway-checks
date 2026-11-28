@@ -83,12 +83,14 @@ def write_junit(payload, nonce, root, xml, returncode):
         ET.ElementTree(suite).write(output, encoding='utf-8', xml_declaration=True)
 
 
-def run_suite(root, xml, command, selected=None):
+def run_suite(root, xml, command, selected=None, *, repo=None):
     root = root.resolve()
     xml = xml.resolve()
     env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}
     if selected is not None:
         env['GATEWAY_SELECTED_TESTS'] = json.dumps(selected)
+    if repo is not None:
+        env['GATEWAY_TARGET_REPO'] = repo
     with tempfile.TemporaryDirectory(prefix='gateway-child-') as child_directory:
         env.update(HOME=child_directory, TMPDIR=child_directory, PYTHONDONTWRITEBYTECODE='1')
         if xml.is_relative_to(root) or xml.is_relative_to(Path(child_directory)):
@@ -122,8 +124,9 @@ def test_count_drops(baseline, candidate):
 
 
 def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_name=False):
+    repo = repo if require_full_name else qualified_repo(repo)
     try:
-        config = load_target(repo if require_full_name else qualified_repo(repo))
+        config = load_target(repo)
     except TargetConfigError as exc:
         print(f'pair failed: {exc}', file=sys.stderr)
         return 1
@@ -133,9 +136,9 @@ def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_n
     with tempfile.TemporaryDirectory(prefix='gateway-pair-') as directory:
         base_xml = Path(directory) / 'base.xml'
         head_xml = Path(directory) / 'head.xml'
-        baseline = run_suite(base, base_xml, config.command, base_tests)
+        baseline = run_suite(base, base_xml, config.command, base_tests, repo=repo)
         base_counts = test_counts(base_xml)
-        candidate = run_suite(head, head_xml, config.command, head_tests)
+        candidate = run_suite(head, head_xml, config.command, head_tests, repo=repo)
         head_counts = test_counts(head_xml)
     drops = test_count_drops(base_counts, head_counts)
     for name in drops:

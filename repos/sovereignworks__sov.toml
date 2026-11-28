@@ -1,14 +1,15 @@
 [test]
 command = ["python3", "-I", "-B", "{checks}/pytest_junit.py", "{junit}"]
 paths = ["packages/*/tests/**/test_*.py", "packages/*/tests/**/*_test.py"]
+helper_dirs = ["packages/*/tests"]
+plugins = []
 
 [protected]
 paths = [
-    ".github/**",
-    "packages/sov-ops/hosts/**",
     "packages/sov-agent/sov_agent/redaction.py",
     "**/migrations/**",
 ]
+deploy = ["deploy/**", "packages/sov-ops/**"]
 
 [runner]
 label = "gateway"
