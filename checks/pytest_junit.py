@@ -1,7 +1,7 @@
 """Run selected pytest files and send outcomes to pair's inherited stream."""
 from importlib import import_module
 from importlib.machinery import PathFinder
-from importlib.util import find_spec
+from importlib.util import find_spec, module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -17,8 +17,12 @@ from checks.targets import load_target
 def selected_files(root, selection):
     if selection is None:
         raise ValueError('GATEWAY_SELECTED_TESTS is required')
-    names = json.loads(selection)
-    if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
+    return validate_selected_files(root, json.loads(selection))
+
+
+def validate_selected_files(root, names):
+    if (not isinstance(names, (list, tuple)) or not names or
+            not all(isinstance(name, str) for name in names)):
         raise ValueError('expected a nonempty list of selected pytest files')
     for name in names:
         path = Path(name)
@@ -27,6 +31,19 @@ def selected_files(root, selection):
                 not (root / path).resolve().is_relative_to(root) or not (root / path).is_file()):
             raise ValueError(f'invalid selected pytest file: {name!r}')
     return sorted(set(names))
+
+
+def group_test_files(root, paths):
+    groups = {}
+    for name in paths:
+        parts = Path(name).parts
+        if len(parts) < 3 or parts[0] != 'packages':
+            raise ValueError(f'selected pytest file must be under packages/<name>: {name!r}')
+        package = root.joinpath(*parts[:2])
+        if not (root / name).resolve().is_relative_to(package):
+            raise ValueError(f'selected pytest file resolves outside its package: {name!r}')
+        groups.setdefault(package, []).append(name)
+    return groups
 
 
 def validate_collection(root, selected, paths):
@@ -102,12 +119,34 @@ def runner_plugins(root, names, source_paths):
     return plugins
 
 
+def pytest_settings(config, root, pytest_root):
+    options = config.ini_options
+    plugins = config.plugins
+    deselect = ()
+    python_root = root
+    if config.packages is not None:
+        options = {'testpaths': ('tests',), **options}
+        package = config.packages.get(pytest_root.name)
+        if package is not None:
+            options.update(package.ini_options)
+            plugins = tuple(dict.fromkeys((*plugins, *package.plugins)))
+            deselect = package.deselect
+            if 'pythonpath' in package.ini_options:
+                python_root = pytest_root
+    python_paths = [python_root / path for path in options.get('pythonpath', ())]
+    if python_root != root and any(not path.resolve().is_relative_to(python_root) for path in python_paths):
+        raise ValueError('package pythonpath resolves outside the package')
+    return options, python_paths, plugins, deselect
+
+
 def write_ini(ini, options, python_paths):
     with ini.open('x', encoding='utf-8') as stream:
         print('[pytest]', file=stream)
         for key, value in options.items():
             if key == 'pythonpath':
                 print(f"pythonpath = {shlex.join(str(path) for path in python_paths)}", file=stream)
+            elif key == 'testpaths':
+                print(f'testpaths = {shlex.join(value)}', file=stream)
             elif isinstance(value, str):
                 print(f'{key} = {value}', file=stream)
             else:
@@ -116,25 +155,52 @@ def write_ini(ini, options, python_paths):
                     print(f'    {line}', file=stream)
 
 
-def pytest_argv(root, ini, names, paths):
+def pytest_argv(root, ini, names, paths, deselect=()):
     argv = [
         '-c', str(ini), '--rootdir', str(root), '--confcutdir', str(root),
         '--import-mode=importlib', '-p', 'no:cacheprovider',
     ]
     for name in names:
         argv.extend(('-p', name))
+    argv.extend(f'--deselect={node}' for node in deselect)
     return [*argv, '--', *paths]
 
 
-def stream_plugin(pytest, root, selected, source_paths):
+def load_root_conftest(root, manager):
+    path = root / 'conftest.py'
+    if not path.is_file():
+        return
+    if not path.resolve().is_relative_to(root):
+        raise ValueError('root conftest resolves outside the checkout')
+    spec = spec_from_file_location('_gateway_root_conftest', path)
+    module = module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    manager.register(module, str(path))
+
+
+def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None):
+    pytest_root = root if pytest_root is None else pytest_root
+    sources = [str(path) for path in source_paths]
+
     class StreamPlugin:
         def __init__(self):
             self.cases = {}
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_load_initial_conftests(self):
-            # Register runner plugins before adding checkout sources.
-            sys.path[:0] = [str(path) for path in source_paths]
+            if pytest_root == root:
+                # Register runner plugins before adding checkout sources.
+                sys.path[:0] = sources
+
+        @pytest.hookimpl(specname='pytest_load_initial_conftests')
+        def pytest_load_package_setup(self, early_config):
+            if pytest_root != root:
+                # Run after pytest adds INI pythonpath entries and before it loads package fixtures.
+                offset = len(early_config.getini('pythonpath'))
+                sys.path[offset:offset] = sources
+                # The package confcutdir excludes the protected checkout-wide hooks.
+                load_root_conftest(root, early_config.pluginmanager)
 
         def pytest_collection_finish(self, session):
             try:
@@ -147,10 +213,11 @@ def stream_plugin(pytest, root, selected, source_paths):
             outcome = yield
             report = outcome.get_result()
             file = item.path.relative_to(root).as_posix()
+            local_file = item.path.relative_to(pytest_root).as_posix()
             case = self.cases.setdefault(item.nodeid, {
                 'file': file,
                 'classname': file.removesuffix('.py').replace('/', '.'),
-                'name': item.nodeid.removeprefix(file + '::'),
+                'name': item.nodeid.removeprefix(local_file + '::'),
                 'outcomes': [],
             })
             if report.failed:
@@ -164,24 +231,36 @@ def stream_plugin(pytest, root, selected, source_paths):
 
 def main(sink):
     fd, nonce = sink.split(':', 1)
-    root = Path.cwd().resolve()
-    paths = selected_files(root, os.environ.get('GATEWAY_SELECTED_TESTS'))
+    pytest_root = root = Path.cwd().resolve()
     config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
+    if config.packages is not None:
+        checkout = os.environ.get('GATEWAY_CHECKOUT_ROOT')
+        if not checkout:
+            raise ValueError('GATEWAY_CHECKOUT_ROOT is required for package tests')
+        root = Path(checkout).resolve()
+        if pytest_root.parent != root / 'packages':
+            raise ValueError('pytest must start in a package directory')
+    paths = selected_files(root, os.environ.get('GATEWAY_SELECTED_TESTS'))
+    prefix = pytest_root.relative_to(root)
+    arguments = [Path(path).relative_to(prefix).as_posix() for path in paths]
     configure_environment(os.environ)
 
     source_paths = package_source_paths(root)
-    python_paths = [root / path for path in config.ini_options.get('pythonpath', ())]
+    if pytest_root != root:
+        source_paths.sort(key=lambda path: not path.is_relative_to(pytest_root))
+    options, python_paths, names, deselect = pytest_settings(config, root, pytest_root)
     reject_package_metadata(source_paths)
 
     import pytest
 
-    extra_plugins = runner_plugins(root, config.plugins, [*python_paths, *source_paths])
-    plugin = stream_plugin(pytest, root, set(paths), source_paths)
+    extra_plugins = runner_plugins(root, names, [*python_paths, *source_paths])
+    plugin = stream_plugin(pytest, root, set(paths), source_paths, pytest_root=pytest_root)
     with tempfile.TemporaryDirectory(prefix='gateway-pytest-') as directory:
         ini = Path(directory) / 'pytest.ini'
-        write_ini(ini, config.ini_options, python_paths)
+        write_ini(ini, options, python_paths)
         # Register the verified modules before -p can resolve a setuptools entry-point alias.
-        result = pytest.main(pytest_argv(root, ini, config.plugins, paths), plugins=[*extra_plugins, plugin])
+        argv = pytest_argv(pytest_root, ini, names, arguments, deselect)
+        result = pytest.main(argv, plugins=[*extra_plugins, plugin])
     if result in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
         with os.fdopen(int(fd), 'w', encoding='utf-8') as stream:
             json.dump({'nonce': nonce, 'cases': list(plugin.cases.values())}, stream)

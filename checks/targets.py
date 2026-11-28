@@ -1,7 +1,8 @@
 """Load target policy from the trusted gateway-checks checkout."""
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from pathlib import Path
+import math
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import sys
@@ -17,16 +18,24 @@ PROTECTED_DEFAULTS = (
     '.github/**', '**/CODEOWNERS',
 )
 CONFIG_KEYS = {
-    'test': {'command', 'paths', 'helper_dirs', 'plugins', 'ini_options'},
+    'test': {'command', 'paths', 'helper_dirs', 'plugins', 'ini_options', 'packages'},
     'protected': {'paths', 'deploy'},
     'runner': {'label'},
     'approvals': {'dir'},
 }
 INI_KEYS = {'asyncio_mode', 'markers', 'filterwarnings', 'pythonpath', 'testpaths'}
+PACKAGE_KEYS = {'testpaths', 'pythonpath', 'markers', 'timeout', 'timeout_method', 'deselect', 'plugins'}
 
 
 class TargetConfigError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class PackageSettings:
+    ini_options: dict[str, str | tuple[str, ...]]
+    deselect: tuple[str, ...]
+    plugins: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,7 @@ class Target:
     test_helper_dirs: tuple[str, ...]
     plugins: tuple[str, ...]
     ini_options: dict[str, str | tuple[str, ...]]
+    packages: dict[str, PackageSettings] | None = None
 
     def is_protected(self, path):
         if any(matches_path(path, pattern) for pattern in self.protected_defaults + self.protected_paths):
@@ -84,6 +94,21 @@ def valid_ini_line(value):
             '\0' not in value and value.splitlines() == [value])
 
 
+def valid_package_path(value):
+    return (
+        valid_ini_line(value) and '\\' not in value and not PureWindowsPath(value).drive
+        and not Path(value).is_absolute() and '..' not in Path(value).parts
+    )
+
+
+def pytest_plugins(repo, field, plugins):
+    if (not isinstance(plugins, list) or
+            not all(isinstance(name, str) and all(part.isidentifier() for part in name.split('.'))
+                    for name in plugins) or len(set(plugins)) != len(plugins)):
+        raise TargetConfigError(f'{repo}: {field} must be a list of unique Python module names')
+    return tuple(plugins)
+
+
 def pytest_ini_options(repo, options):
     if not isinstance(options, dict):
         raise TargetConfigError(f'{repo}: test.ini_options must be a table')
@@ -109,6 +134,51 @@ def pytest_ini_options(repo, options):
         if not isinstance(value, list) or not all(valid_ini_line(item) for item in value):
             raise TargetConfigError(f'{repo}: test.ini_options.{key} must contain single-line strings')
         result[key] = tuple(value)
+    return result
+
+
+def pytest_packages(repo, packages):
+    if not isinstance(packages, dict):
+        raise TargetConfigError(f'{repo}: test.packages must be a table')
+    result = {}
+    for name, table in packages.items():
+        field = f'test.packages.{name}'
+        if not valid_package_path(name) or Path(name).name != name:
+            raise TargetConfigError(f'{repo}: invalid test.packages directory name {name!r}')
+        if not isinstance(table, dict):
+            raise TargetConfigError(f'{repo}: {field} must be a table')
+        if unknown := table.keys() - PACKAGE_KEYS:
+            raise TargetConfigError(f'{repo}: unsupported {field} keys: {sorted(unknown)!r}')
+
+        options = {}
+        for key in ('testpaths', 'pythonpath', 'markers'):
+            if key not in table:
+                continue
+            value = table[key]
+            valid_item = valid_ini_line if key == 'markers' else valid_package_path
+            if not isinstance(value, list) or not all(valid_item(item) for item in value):
+                expected = 'single-line strings' if key == 'markers' else 'package-relative paths'
+                raise TargetConfigError(f'{repo}: {field}.{key} must be a list of {expected}')
+            options[key] = tuple(value)
+        if 'timeout' in table:
+            value = table['timeout']
+            if (type(value) not in (int, float) or value < 0 or
+                    (isinstance(value, float) and not math.isfinite(value))):
+                raise TargetConfigError(f'{repo}: {field}.timeout must be a finite nonnegative number')
+            options['timeout'] = str(value)
+        if 'timeout_method' in table:
+            value = table['timeout_method']
+            if value not in ('thread', 'signal'):
+                raise TargetConfigError(f'{repo}: {field}.timeout_method must be thread or signal')
+            options['timeout_method'] = value
+
+        deselect = table.get('deselect', [])
+        if not isinstance(deselect, list) or not all(
+            valid_ini_line(node) and valid_package_path(node.partition('::')[0]) for node in deselect
+        ):
+            raise TargetConfigError(f'{repo}: {field}.deselect must be a list of package-relative node IDs')
+        plugins = pytest_plugins(repo, f'{field}.plugins', table.get('plugins', []))
+        result[name] = PackageSettings(options, tuple(deselect), plugins)
     return result
 
 
@@ -161,12 +231,9 @@ def load_target(repo):
     ):
         if not valid_globs(globs):
             raise TargetConfigError(f'{repo}: {field} must be a list of repository-relative globs')
-    plugins = test.get('plugins', [])
-    if (not isinstance(plugins, list) or
-            not all(isinstance(name, str) and all(part.isidentifier() for part in name.split('.'))
-                    for name in plugins) or len(set(plugins)) != len(plugins)):
-        raise TargetConfigError(f'{repo}: test.plugins must be a list of unique Python module names')
+    plugins = pytest_plugins(repo, 'test.plugins', test.get('plugins', []))
     ini_options = pytest_ini_options(repo, test.get('ini_options', {}))
+    packages = pytest_packages(repo, test['packages']) if 'packages' in test else None
     if not isinstance(label, str) or not label.strip():
         raise TargetConfigError(f'{repo}: runner.label must be a nonempty string')
     expected_dir = 'approvals' if repo.lower() == SANDBOX_REPO else f'approvals/{key}'
@@ -176,7 +243,7 @@ def load_target(repo):
     return Target(
         command=tuple(argv), test_paths=tuple(test_paths or ()), protected_paths=tuple(protected_paths),
         runner_label=label, approvals_dir=expected_dir, protected_defaults=PROTECTED_DEFAULTS + tuple(deploy),
-        test_helper_dirs=tuple(helper_dirs), plugins=tuple(plugins), ini_options=ini_options,
+        test_helper_dirs=tuple(helper_dirs), plugins=plugins, ini_options=ini_options, packages=packages,
     )
 
 

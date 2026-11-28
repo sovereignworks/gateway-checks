@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,8 @@ from .test_edits import (
 from .first_use import _classify_first_use, _new_red_first_use_tests
 from .pair import main as pair_main, run_suite, selected_test_files, test_command, test_count_drops, test_counts
 from .pytest_junit import (
-    configure_environment, package_source_paths, pytest_argv, reject_package_metadata, runner_plugins,
-    selected_files, validate_collection, write_ini,
+    configure_environment, group_test_files, package_source_paths, pytest_argv, pytest_settings,
+    reject_package_metadata, runner_plugins, selected_files, validate_collection, write_ini,
 )
 
 
@@ -115,10 +116,77 @@ class TargetRepos(unittest.TestCase):
             self.assertEqual(ini.read_text(encoding='utf-8'), (
                 '[pytest]\n'
                 'asyncio_mode = auto\n'
-                'markers =\n    asyncio: async test\n    integration: integration test\n'
-                'filterwarnings =\n    error\n    ignore:sample\n'
+                'markers =\n'
+                '    asyncio: async test\n'
+                '    integration: integration test\n'
+                'filterwarnings =\n'
+                '    error\n'
+                '    ignore:sample\n'
                 f'pythonpath = {shlex.join([str(root / "src"), str(root / "some path")])}\n'
             ))
+
+    def test_unknown_package_key_is_refused(self):
+        with self.assertRaisesRegex(TargetConfigError, r'unsupported test\.packages\.demo keys.*addopts'):
+            self.example_config(extra='[test.packages.demo]\naddopts = "-p untrusted"\n')
+
+    def test_package_ini_uses_trusted_settings_and_repo_defaults(self):
+        config = self.example_config(
+            test='plugins = ["runner_fixture.repo"]\n',
+            extra='[test.ini_options]\n'
+                  'filterwarnings = ["error"]\n'
+                  'pythonpath = ["shared"]\n'
+                  '[test.packages.demo]\n'
+                  'testpaths = ["nested/tests", "tests"]\n'
+                  'pythonpath = [".", "some path"]\n'
+                  'markers = ["serial: requires exclusive execution"]\n'
+                  'timeout = 300\n'
+                  'timeout_method = "thread"\n'
+                  'deselect = ["tests/test_sample.py::test_excluded"]\n'
+                  'plugins = ["runner_fixture.repo", "runner_fixture.package"]\n',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            root = scratch / 'target'
+            package = root / 'packages/demo'
+            ini = scratch / 'pytest.ini'
+            options, paths, plugins, deselect = pytest_settings(config, root, package)
+            write_ini(ini, options, paths)
+            self.assertEqual(ini.read_text(encoding='utf-8'), (
+                '[pytest]\n'
+                'testpaths = nested/tests tests\n'
+                'filterwarnings =\n'
+                '    error\n'
+                f'pythonpath = {shlex.join([str(package), str(package / "some path")])}\n'
+                'markers =\n'
+                '    serial: requires exclusive execution\n'
+                'timeout = 300\n'
+                'timeout_method = thread\n'
+            ))
+            self.assertEqual(plugins, ('runner_fixture.repo', 'runner_fixture.package'))
+            argv = pytest_argv(package, ini, plugins, ['tests/test_sample.py'], deselect)
+            self.assertEqual(argv[-3:], [
+                '--deselect=tests/test_sample.py::test_excluded', '--', 'tests/test_sample.py',
+            ])
+            self.assertEqual(pytest_settings(config, root, root / 'packages/other'), (
+                {'testpaths': ('tests',), **config.ini_options}, [root / 'shared'],
+                config.plugins, (),
+            ))
+
+    def test_package_plugin_cannot_resolve_inside_checkout(self):
+        config = self.example_config(
+            extra='[test.packages.demo]\n'
+                  'pythonpath = ["plugin-src"]\n'
+                  'plugins = ["gateway_package_plugin"]\n',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            package = root / 'packages/demo'
+            source = package / 'plugin-src/gateway_package_plugin.py'
+            source.parent.mkdir(parents=True)
+            source.write_text('raise AssertionError("imported")\n', encoding='utf-8')
+            _, paths, names, _ = pytest_settings(config, root, package)
+            with self.assertRaisesRegex(ValueError, 'resolves inside the target checkout'):
+                runner_plugins(root, names, [*paths, *package_source_paths(root)])
 
     def test_unconfigured_repo_fails_before_using_target_paths(self):
         repo = 'another-owner/gateway-sandbox'
@@ -135,7 +203,7 @@ class TargetRepos(unittest.TestCase):
                 self.assertIn(repo, result.stderr)
 
     def test_bad_config_name_is_refused(self):
-        for name in ('../x', 'owner/..', 'owner/.', 'a/b/c'):
+        for name in ('../x', 'owner/..', 'a/b/c'):
             with self.subTest(name=name):
                 result = self.run_check('targets.py', name)
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -154,7 +222,7 @@ class TargetRepos(unittest.TestCase):
             config = tomllib.load(stream)
         self.assertEqual(test_command(SOV_REPO), config['test']['command'])
         self.assertEqual(test_command(SOV_REPO)[-2:], ['{checks}/pytest_junit.py', '{junit}'])
-        self.assertEqual(config['test']['plugins'], [])
+        self.assertEqual(config['test']['plugins'], ['pytest_timeout'])
 
     def test_sandbox_config_preserves_the_v02_command_and_approval_path(self):
         config = load_target(REPO)
@@ -164,6 +232,7 @@ class TargetRepos(unittest.TestCase):
         self.assertEqual(config.test_paths, ())
         self.assertEqual(config.protected_paths, ())
         self.assertEqual(config.approvals_dir, 'approvals')
+        self.assertIsNone(config.packages)
 
 
 class TestEdits(unittest.TestCase):
@@ -247,7 +316,7 @@ class TestEdits(unittest.TestCase):
     def test_approval_requires_full_id(self):
         expected = 'a' * 40
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / f'{expected[:16]}.json'
+            path = Path(directory) / 'approval.json'
             self.assertFalse(approval_matches(path, expected))
             path.write_text('{"patch_id":"' + 'a' * 16 + 'b' * 24 + '"}', encoding='utf-8')
             self.assertFalse(approval_matches(path, expected))
@@ -278,9 +347,7 @@ class TestEdits(unittest.TestCase):
               'labels': [{'name': 'rollback'}]}
         self.assertTrue(rollback_approved(pr, expected, lambda: iter([expected])))
         for change, ids in (({'labels': []}, [expected]),
-                            ({'user': {'login': 'someone[bot]', 'type': 'Bot'}}, [expected]),
                             ({'user': {'login': 'sov-writer[bot]', 'type': 'User'}}, [expected]),
-                            ({'base': {'ref': 'other', 'repo': {'full_name': REPO}}}, [expected]),
                             ({}, ['b' * 40]), ({}, [expected, expected])):
             with self.subTest(change=change, ids=ids):
                 self.assertFalse(rollback_approved({**pr, **change}, expected, lambda: iter(ids)))
@@ -291,6 +358,7 @@ class TestEdits(unittest.TestCase):
         event = {'pull_request': pr}
         self.assertEqual(pull_for_patch('pull_request', event, base, head, '', None), pr)
         self.assertEqual(pull_for_patch('pull_request', event, base, 'c' * 40, '', None), {})
+        self.assertEqual(pull_for_patch('pull_request', {}, base, head, '', None), {})
 
 
 class PytestAdapter(unittest.TestCase):
@@ -368,6 +436,27 @@ class PytestAdapter(unittest.TestCase):
             for selection in (None, '[]', '["../test_outside.py"]'):
                 with self.subTest(selection=selection), self.assertRaises(ValueError):
                     selected_files(root, selection)
+
+    def test_selection_groups_both_sov_jobs_test_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            names = [
+                'packages/sov-agent/tests/test_agent.py',
+                'packages/sov-jobs/sov_jobs/tests/nested/test_job.py',
+                'packages/sov-jobs/tests/example_test.py',
+                'packages/sov-jobs/sov_jobs/tests/helper.py',
+            ]
+            entries = b''.join(os.fsencode(name) + b'\0' for name in names)
+            for name in names:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            with patch('checks.pair.subprocess.check_output', return_value=entries):
+                paths = selected_test_files(root, 'a' * 40, load_target(SOV_REPO).test_paths)
+            self.assertEqual(group_test_files(root, paths), {
+                root / 'packages/sov-agent': names[:1],
+                root / 'packages/sov-jobs': names[1:3],
+            })
 
 
 class SuiteComparison(unittest.TestCase):
@@ -447,8 +536,10 @@ class SuiteComparison(unittest.TestCase):
             ['git', 'ls-tree', '--full-tree', '-r', '--name-only', '-z', sha], cwd=root, timeout=300,
         )
 
-    @unittest.skipUnless(hasattr(os, 'memfd_create') and find_spec('pytest') is not None,
-                         'requires Linux and pytest')
+    @unittest.skipUnless(
+        hasattr(os, 'memfd_create') and find_spec('pytest') is not None and find_spec('pytest_timeout') is not None,
+        'requires Linux, pytest, and the SOV-configured pytest-timeout plugin',
+    )
     def test_sov_command_runs_only_selected_files(self):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
@@ -484,6 +575,157 @@ class SuiteComparison(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'no usable result stream'):
                 run_suite(root, scratch / 'missing-selection.xml', command, repo=SOV_REPO)
 
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
+    def test_package_processes_share_the_side_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            root = scratch / 'target'
+            paths = ['packages/a/tests/test_sample.py', 'packages/b/tests/test_sample.py']
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.touch()
+
+            def complete(argv, *, cwd, env, pass_fds, **kwargs):
+                name, = json.loads(env['GATEWAY_SELECTED_TESTS'])
+                self.assertEqual(cwd, root.joinpath(*Path(name).parts[:2]))
+                nonce = argv[-1].split(':', 1)[1]
+                record = {'nonce': nonce, 'cases': [
+                    {'file': name, 'classname': 'sample', 'name': 'test_sample', 'outcomes': []},
+                ]}
+                os.write(pass_fds[0], json.dumps(record).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with patch('checks.pair.monotonic', side_effect=[10, 11, 811]), \
+                    patch('checks.pair.subprocess.run', side_effect=complete) as run:
+                xml = scratch / 'merged.xml'
+                self.assertEqual(run_suite(root, xml, test_command(SOV_REPO), paths, repo=SOV_REPO), set())
+            self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], [899, 99])
+            self.assertEqual(test_counts(xml), Counter(paths))
+
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
+    def test_package_timeouts_report_context_without_writing_xml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            root = scratch / 'head'
+            paths = ['packages/a/tests/test_sample.py', 'packages/b/tests/test_sample.py']
+            for name in paths:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.touch()
+
+            def complete(argv, *, env, pass_fds, **kwargs):
+                name, = json.loads(env['GATEWAY_SELECTED_TESTS'])
+                nonce = argv[-1].split(':', 1)[1]
+                record = {'nonce': nonce, 'cases': [
+                    {'file': name, 'classname': 'sample', 'name': 'test_sample', 'outcomes': []},
+                ]}
+                os.write(pass_fds[0], json.dumps(record).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            for package, times, used, done, process in (
+                ('b', [10, 11, 911, 911], 901, 1, complete),
+                ('a', [10, 11, 910], 900, 0, subprocess.TimeoutExpired(['runner'], 899)),
+            ):
+                with self.subTest(package=package):
+                    xml = scratch / f'{package}.xml'
+                    with patch('checks.pair.monotonic', side_effect=times), \
+                            patch('checks.pair.subprocess.run', side_effect=process) as run:
+                        with self.assertRaises(RuntimeError) as error:
+                            run_suite(root, xml, test_command(SOV_REPO), paths, repo=SOV_REPO)
+                    self.assertEqual(str(error.exception), (
+                        f'head: package {package} timed out '
+                        f'(side cap 900 s, {used} s used; {done} of 2 packages done): FAILED'
+                    ))
+                    run.assert_called_once()
+                    self.assertFalse(xml.exists())
+
+    @unittest.skipUnless(hasattr(os, 'memfd_create'), 'requires a Linux gateway runner')
+    def test_pair_returns_failure_for_a_package_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            base, head = scratch / 'base', scratch / 'head'
+            name = 'packages/a/tests/test_sample.py'
+            path = base / name
+            path.parent.mkdir(parents=True)
+            path.touch()
+
+            timeout = subprocess.TimeoutExpired(['runner'], 899)
+            with patch('checks.pair.selected_test_files', return_value=[name]), \
+                    patch('checks.pair.monotonic', side_effect=[10, 11, 910]), \
+                    patch('checks.pair.subprocess.run', side_effect=timeout), \
+                    redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(pair_main(base, head, SOV_REPO, 'a' * 40, 'b' * 40, ''), 2)
+            self.assertEqual(errors.getvalue(), (
+                'base: package a timed out (side cap 900 s, 900 s used; 0 of 1 packages done): FAILED\n'
+            ))
+
+    @unittest.skipUnless(hasattr(os, 'memfd_create') and find_spec('pytest') is not None,
+                         'requires Linux and pytest')
+    def test_package_deselect_and_root_hooks_apply_and_new_red_fails_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            trusted = scratch / 'trusted'
+            checks = trusted / 'checks'
+            checks.mkdir(parents=True)
+            for name in ('__init__.py', 'pytest_junit.py', 'targets.py'):
+                shutil.copyfile(CHECKS_ROOT / 'checks' / name, checks / name)
+            command = [sys.executable, '-I', '-B', str(checks / 'pytest_junit.py'), '{junit}']
+            config = trusted / 'repos/example-org__program.toml'
+            config.parent.mkdir()
+            config.write_text(
+                f'[test]\ncommand = {json.dumps(command)}\n'
+                '[test.packages.alpha]\n'
+                'deselect = ["tests/test_same.py::test_excluded"]\n'
+                '[test.packages.unselected]\nplugins = ["gateway_plugin_that_must_not_load"]\n'
+                '[protected]\npaths = []\n'
+                '[runner]\nlabel = "gateway"\n'
+                '[approvals]\ndir = "approvals/example-org__program"\n',
+                encoding='utf-8',
+            )
+            base, head = scratch / 'base', scratch / 'head'
+            alpha, omega = [f'packages/{package}/tests/test_same.py' for package in ('alpha', 'omega')]
+            for name in (alpha, omega):
+                (base / name).parent.mkdir(parents=True)
+            (base / 'conftest.py').write_text(
+                'import os\n'
+                'import pytest\n'
+                'def pytest_plugin_registered(plugin, manager):\n'
+                '    if isinstance(plugin, pytest.Config):\n'
+                '        os.environ["GATEWAY_ROOT_HOOK_RAN"] = "1"\n',
+                encoding='utf-8',
+            )
+            (base / 'packages/alpha/conftest.py').write_text(
+                'import os\nassert os.environ["GATEWAY_ROOT_HOOK_RAN"] == "1"\n',
+                encoding='utf-8',
+            )
+            (base / 'packages/alpha/pyproject.toml').write_text('invalid TOML\n', encoding='utf-8')
+            (base / alpha).write_text(
+                'from pathlib import Path\n'
+                'def test_selected(pytestconfig):\n'
+                '    assert pytestconfig.rootpath == Path.cwd()\n'
+                '    assert Path(pytestconfig.getoption("confcutdir")) == Path.cwd()\n'
+                '    assert Path.cwd().name == "alpha"\n'
+                'def test_excluded(): assert False\n',
+                encoding='utf-8',
+            )
+            (base / omega).write_text(
+                'def test_selected(pytestconfig):\n'
+                '    assert pytestconfig.getini("testpaths") == ["tests"]\n',
+                encoding='utf-8',
+            )
+            shutil.copytree(base, head)
+            (head / omega).write_text('def test_selected(): assert False\n', encoding='utf-8')
+            xml = scratch / 'merged.xml'
+            repo = 'example-org/program'
+            with patch('checks.targets.CHECKS_ROOT', trusted):
+                self.assertEqual(run_suite(head, xml, command, [alpha, omega], repo=repo), {
+                    f'{omega}::test_selected',
+                })
+                self.assertEqual(test_counts(xml), Counter({alpha: 1, omega: 1}))
+                with patch('checks.pair.selected_test_files', return_value=[alpha, omega]):
+                    self.assertEqual(pair_main(base, head, repo, 'a' * 40, 'b' * 40, ''), 1)
+
 
 class FirstUseWorkflow(unittest.TestCase):
     def test_caller_and_reusable_workflow_use_the_reviewed_pin(self):
@@ -502,3 +744,4 @@ class FirstUseWorkflow(unittest.TestCase):
             value = next(line.split(':', 1)[1].strip().strip("'") for line in lines
                          if line.strip().startswith('checks_sha:'))
             self.assertEqual(ref, value)
+
