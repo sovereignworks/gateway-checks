@@ -203,7 +203,7 @@ class TargetRepos(unittest.TestCase):
                 self.assertIn(repo, result.stderr)
 
     def test_bad_config_name_is_refused(self):
-        for name in ('../x', 'owner/..', 'a/b/c'):
+        for name in ('../x', 'owner/..', 'owner/.', 'a/b/c'):
             with self.subTest(name=name):
                 result = self.run_check('targets.py', name)
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -316,7 +316,7 @@ class TestEdits(unittest.TestCase):
     def test_approval_requires_full_id(self):
         expected = 'a' * 40
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'approval.json'
+            path = Path(directory) / f'{expected[:16]}.json'
             self.assertFalse(approval_matches(path, expected))
             path.write_text('{"patch_id":"' + 'a' * 16 + 'b' * 24 + '"}', encoding='utf-8')
             self.assertFalse(approval_matches(path, expected))
@@ -347,7 +347,9 @@ class TestEdits(unittest.TestCase):
               'labels': [{'name': 'rollback'}]}
         self.assertTrue(rollback_approved(pr, expected, lambda: iter([expected])))
         for change, ids in (({'labels': []}, [expected]),
+                            ({'user': {'login': 'someone[bot]', 'type': 'Bot'}}, [expected]),
                             ({'user': {'login': 'sov-writer[bot]', 'type': 'User'}}, [expected]),
+                            ({'base': {'ref': 'other', 'repo': {'full_name': REPO}}}, [expected]),
                             ({}, ['b' * 40]), ({}, [expected, expected])):
             with self.subTest(change=change, ids=ids):
                 self.assertFalse(rollback_approved({**pr, **change}, expected, lambda: iter(ids)))
@@ -744,4 +746,3 @@ class FirstUseWorkflow(unittest.TestCase):
             value = next(line.split(':', 1)[1].strip().strip("'") for line in lines
                          if line.strip().startswith('checks_sha:'))
             self.assertEqual(ref, value)
-

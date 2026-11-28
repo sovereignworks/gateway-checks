@@ -6,7 +6,7 @@ paths = [
     "packages/sov-jobs/sov_jobs/tests/**/test_*.py",
     "packages/sov-jobs/sov_jobs/tests/**/*_test.py",
 ]
-helper_dirs = ["packages/*/tests"]
+helper_dirs = ["packages/*/tests", "packages/sov-jobs/sov_jobs/tests"]
 plugins = ["pytest_timeout"]
 
 [test.packages."sov-agent"]
