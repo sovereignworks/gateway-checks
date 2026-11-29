@@ -291,7 +291,11 @@ def uv_invocation(root, package, config):
     ]
     if settings.uv_project == 'workspace':
         argv.extend(('--package', settings.uv_package))
-    for flag, names in (('--extra', settings.uv_extras), ('--group', settings.uv_groups)):
+    for flag, names in (
+        ('--extra', settings.uv_extras),
+        ('--group', settings.uv_groups),
+        ('--with', settings.uv_with),
+    ):
         for name in names:
             argv.extend((flag, name))
     argv.extend(('--', 'python', '-I', '-B', '{checks}/pytest_junit.py', '{junit}'))

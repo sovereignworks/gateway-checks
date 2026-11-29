@@ -1,5 +1,5 @@
 """Load target policy from the trusted gateway-checks checkout."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 import math
 from pathlib import Path, PureWindowsPath
@@ -31,7 +31,7 @@ CONFIG_KEYS = {
 INI_KEYS = {'asyncio_mode', 'markers', 'filterwarnings', 'pythonpath', 'testpaths'}
 PACKAGE_KEYS = {
     'testpaths', 'pythonpath', 'markers', 'timeout', 'timeout_method', 'deselect', 'plugins',
-    'uv_package', 'uv_extras', 'uv_groups', 'uv_project',
+    'uv_package', 'uv_extras', 'uv_groups', 'uv_with', 'uv_project',
 }
 UV_KEYS = {'enabled', 'bin', 'cache_dir', 'python'}
 UV_NAME = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?')
@@ -50,6 +50,8 @@ class PackageSettings:
     uv_extras: tuple[str, ...]
     uv_groups: tuple[str, ...]
     uv_project: str
+    uv_with: tuple[str, ...] = ()
+    explicit_uv_deps: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -221,14 +223,15 @@ def pytest_packages(repo, packages):
         if uv_project not in ('workspace', 'standalone'):
             raise TargetConfigError(f'{repo}: {field}.uv_project must be workspace or standalone')
         uv_lists = {}
-        for key in ('uv_extras', 'uv_groups'):
+        for key in ('uv_extras', 'uv_groups', 'uv_with'):
             value = table.get(key, [])
             if not isinstance(value, list) or not all(valid_uv_name(item) for item in value):
                 raise TargetConfigError(f'{repo}: {field}.{key} must be a list of names')
             uv_lists[key] = tuple(value)
+        explicit_uv_deps = 'uv_extras' in table or 'uv_groups' in table
         result[name] = PackageSettings(
             options, tuple(deselect), plugins, uv_package=uv_package,
-            uv_project=uv_project, **uv_lists,
+            uv_project=uv_project, explicit_uv_deps=explicit_uv_deps, **uv_lists,
         )
     return result
 
@@ -252,6 +255,45 @@ def pytest_uv(repo, table):
             raise TargetConfigError(f'{repo}: test.uv.{key} must be an absolute path')
         paths[key] = Path(value)
     return UvSettings(**paths) if enabled else None
+
+
+def workspace_packages(root):
+    """Return sorted directory names under root/packages/ that declare a [project] table."""
+    packages_dir = Path(root) / 'packages'
+    if not packages_dir.is_dir():
+        return ()
+    found = []
+    for entry in sorted(packages_dir.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        manifest = entry / 'pyproject.toml'
+        if not manifest.is_file() or manifest.is_symlink():
+            continue
+        try:
+            with manifest.open('rb') as stream:
+                data = tomllib.load(stream)
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise TargetConfigError(f'{manifest}: cannot load pyproject.toml: {exc}') from exc
+        if isinstance(data.get('project'), dict):
+            found.append(entry.name)
+    return tuple(found)
+
+
+def missing_explicit_package_entries(target, workspace_root=None):
+    """Report packages missing a [test.packages] table or explicit uv_extras/uv_groups."""
+    packages = target.packages or {}
+    missing = {}
+    if workspace_root is not None:
+        root = Path(workspace_root)
+        if not root.is_dir():
+            raise TargetConfigError(f'workspace root is not a directory: {workspace_root}')
+        for name in workspace_packages(root):
+            if name not in packages:
+                missing[name] = f'missing [test.packages."{name}"] table'
+    for name, settings in sorted(packages.items()):
+        if not (settings.explicit_uv_deps or settings.uv_extras or settings.uv_groups):
+            missing[name] = 'missing explicit uv_extras or uv_groups'
+    return {name: missing[name] for name in sorted(missing)}
 
 
 def load_target(repo):
