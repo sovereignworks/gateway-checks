@@ -1073,7 +1073,7 @@ class OfflineUv(unittest.TestCase):
 
     def test_uv_argv_environment_and_working_directories(self):
         variants = (
-            ('sov-agent', self.root, ['--package', 'sov-agent', '--extra', 'dev', '--extra', 'server', '--with', 'croniter']),
+            ('sov-agent', self.root, ['--package', 'sov-agent', '--extra', 'dev', '--extra', 'server']),
             ('sov-qual', self.root, ['--package', 'sov-qual', '--extra', 'test']),
             ('sov-works', self.root, ['--package', 'sovereignworks', '--extra', 'test']),
         )
