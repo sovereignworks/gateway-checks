@@ -210,7 +210,7 @@ class TargetRepos(unittest.TestCase):
         ))
         self.assertEqual(len(config.packages), 20)
         packages = {'sov-works': 'sovereignworks', 'sov-works-site': 'sov-common'}
-        extras = {'sov-agent': ('dev', 'server'), 'sov-agile': ('dev', 'server'), 'sov-build': ('dev', 'server'), 'sov-env': ('dev', 'server', 'lite'), 'sov-jobs': ('store', 'native-v2', 'dev'), 'sov-qual': ('test',), 'sov-works': ('test',)}
+        extras = {'sov-agent': ('dev', 'server'), 'sov-agile': ('dev', 'server', 'mcp-test'), 'sov-build': ('dev', 'server'), 'sov-env': ('dev', 'server', 'lite'), 'sov-jobs': ('store', 'native-v2', 'dev', 'postgres'), 'sov-qual': ('test',), 'sov-works': ('test',)}
         for name, settings in config.packages.items():
             with self.subTest(package=name):
                 self.assertEqual(settings.uv_project, 'workspace')

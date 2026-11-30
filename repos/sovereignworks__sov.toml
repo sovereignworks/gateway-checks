@@ -19,6 +19,7 @@ python = "/usr/bin/python3"
 
 # Per-package uv_extras mapping from RM tick pair_stage.sh extras(), proven 11-03..11-24
 # (sov-works and sov-works-site retain their uv_package/uv_extras; the tick did not cover them).
+# Gateway collect-only on 2026-11-30 found that sov-agile tests need mcp (use mcp-test due to the declared mcp conflicts) and sov-jobs tests need psycopg2.
 # sov does not use uv_with. Each package declares its test dependencies in its extras.
 # A --with overlay environment fails the pytest_junit uv-project-environment guard.
 [test.packages."sov-agent"]
@@ -35,7 +36,7 @@ markers = [
 ]
 
 [test.packages."sov-agile"]
-uv_extras = ["dev", "server"]
+uv_extras = ["dev", "server", "mcp-test"]
 timeout = 300
 timeout_method = "thread"
 plugins = ["pytest_timeout"]
@@ -81,7 +82,7 @@ markers = ["journey: end-to-end against real Docker and a real SOV-JOBS (slow)"]
 uv_extras = ["dev"]
 
 [test.packages."sov-jobs"]
-uv_extras = ["store", "native-v2", "dev"]
+uv_extras = ["store", "native-v2", "dev", "postgres"]
 testpaths = ["sov_jobs/tests", "tests"]
 pythonpath = ["."]
 markers = [

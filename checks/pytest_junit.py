@@ -238,14 +238,19 @@ def main(sink):
     arguments = [Path(path).relative_to(prefix).as_posix() for path in paths]
     configure_environment(os.environ)
 
-    source_paths = package_source_paths(root)
+    checkout_source_paths = package_source_paths(root)
+    source_paths = checkout_source_paths
     if pytest_root != root:
-        source_paths.sort(key=lambda path: not path.is_relative_to(pytest_root))
+        checkout_source_paths.sort(key=lambda path: not path.is_relative_to(pytest_root))
+        source_paths = [
+            path for path in checkout_source_paths
+            if path.is_relative_to(pytest_root) and path.resolve().is_relative_to(pytest_root)
+        ]
     options, python_paths, names, deselect = pytest_settings(config, root, pytest_root)
 
     import pytest
 
-    extra_plugins = runner_plugins(root, names, [*python_paths, *source_paths])
+    extra_plugins = runner_plugins(root, names, [*python_paths, *checkout_source_paths])
     plugin = stream_plugin(pytest, root, set(paths), source_paths, pytest_root=pytest_root)
     with tempfile.TemporaryDirectory(prefix='gateway-pytest-') as directory:
         ini = Path(directory) / 'pytest.ini'
