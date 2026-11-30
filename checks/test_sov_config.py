@@ -32,9 +32,7 @@ EXPECTED_SOV_GROUPS = {
     'sov-log': ('dev',),
     'sov-secrets': ('dev',),
 }
-EXPECTED_SOV_WITH = {
-    'sov-agent': ('croniter',),
-}
+EXPECTED_SOV_WITH = {}
 EXPECTED_SOV_UV_PACKAGE = {
     'sov-works': 'sovereignworks',
     'sov-works-site': 'sov-common',
@@ -92,7 +90,7 @@ def write_synthetic_target(tmp, packages_toml, repo='sovereignworks/demo'):
 
 
 class SovConfigTests(unittest.TestCase):
-    def test_sov_agent_uv_invocation_has_server_extra_and_croniter_with(self):
+    def test_sov_agent_uv_invocation_has_server_extra_and_no_with_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             checkout, uv = fake_uv_workspace(tmp)
             config = replace(load_target(SOV_REPO), uv=uv)
@@ -100,6 +98,7 @@ class SovConfigTests(unittest.TestCase):
             self.assertEqual(cwd, checkout)
             self.assertIn('--offline', argv)
             self.assertIn('--frozen', argv)
+            self.assertNotIn('--with', argv)
             self.assertTrue(
                 contains_subsequence(
                     argv,
@@ -107,11 +106,20 @@ class SovConfigTests(unittest.TestCase):
                         '--package', 'sov-agent',
                         '--extra', 'dev',
                         '--extra', 'server',
-                        '--with', 'croniter',
                     ],
                 ),
                 f'unexpected uv argv for sov-agent: {argv!r}',
             )
+
+    def test_sov_config_declares_no_uv_with(self):
+        target = load_target(SOV_REPO)
+        for name, settings in target.packages.items():
+            with self.subTest(package=name):
+                self.assertFalse(
+                    settings.uv_with,
+                    f'{name} must declare test dependencies in extras because a --with '
+                    'overlay fails the pytest_junit uv-project-environment guard',
+                )
 
     def test_sov_mapped_packages_uv_invocations(self):
         with tempfile.TemporaryDirectory() as tmp:

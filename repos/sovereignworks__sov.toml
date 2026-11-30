@@ -17,11 +17,12 @@ bin = "/usr/local/bin/uv"
 cache_dir = "/opt/gateway/uv-cache"
 python = "/usr/bin/python3"
 
-# Per-package uv_extras and uv_with mapping from RM tick pair_stage.sh extras(), proven 11-03..11-24
+# Per-package uv_extras mapping from RM tick pair_stage.sh extras(), proven 11-03..11-24
 # (sov-works and sov-works-site retain their uv_package/uv_extras; the tick did not cover them).
+# sov does not use uv_with. Each package declares its test dependencies in its extras.
+# A --with overlay environment fails the pytest_junit uv-project-environment guard.
 [test.packages."sov-agent"]
 uv_extras = ["dev", "server"]
-uv_with = ["croniter"]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
