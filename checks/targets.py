@@ -19,10 +19,11 @@ PROTECTED_DEFAULTS = (
     '.github/**', '**/CODEOWNERS',
 )
 UV_PROTECTED_DEFAULTS = ('**/uv.lock', '**/uv.toml', '**/.python-version', '**/.python-versions')
+DEFAULT_SIDE_TIMEOUT = 900
 CONFIG_KEYS = {
     'test': {
         'command', 'paths', 'helper_dirs', 'no_test_paths', 'plugins',
-        'ini_options', 'packages', 'uv', 'select',
+        'ini_options', 'packages', 'uv', 'select', 'side_timeout_s',
     },
     'protected': {'paths', 'deploy'},
     'runner': {'label'},
@@ -76,6 +77,7 @@ class Target:
     uv: UvSettings | None = None
     select: str = 'all'
     no_test_paths: tuple[str, ...] = ()
+    side_timeout_s: int = DEFAULT_SIDE_TIMEOUT
 
     def is_protected(self, path):
         if is_package_metadata(path):
@@ -355,6 +357,9 @@ def load_target(repo):
         raise TargetConfigError(f'{repo}: test.select must be "changed-packages" or "all"')
     if select == 'changed-packages' and (not packages or not test_paths):
         raise TargetConfigError(f'{repo}: test.select = "changed-packages" requires test.packages and test.paths')
+    side_timeout_s = test.get('side_timeout_s', DEFAULT_SIDE_TIMEOUT)
+    if type(side_timeout_s) is not int or not 60 <= side_timeout_s <= 14400:
+        raise TargetConfigError(f'{repo}: test.side_timeout_s must be an integer in 60..14400')
     uv = pytest_uv(repo, test.get('uv', {}))
     if uv is not None and not packages:
         raise TargetConfigError(f'{repo}: test.uv requires a nonempty test.packages table')
@@ -371,7 +376,7 @@ def load_target(repo):
         command=tuple(argv), test_paths=tuple(test_paths or ()), protected_paths=tuple(protected_paths),
         runner_label=label, approvals_dir=expected_dir, protected_defaults=protected_defaults,
         test_helper_dirs=tuple(helper_dirs), plugins=plugins, ini_options=ini_options, packages=packages,
-        uv=uv, select=select, no_test_paths=tuple(no_test_paths),
+        uv=uv, select=select, no_test_paths=tuple(no_test_paths), side_timeout_s=side_timeout_s,
     )
 
 
