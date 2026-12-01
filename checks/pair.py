@@ -1,5 +1,8 @@
+import argparse
 from collections import Counter, deque
 from contextlib import ExitStack
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import re
 import secrets
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,14 +24,15 @@ if not __package__:
 from checks.pytest_junit import group_test_files, validate_selected_files
 from checks.suite_compare import report
 from checks.targets import (
-    METADATA_PATHS, TargetConfigError, is_package_metadata, load_target, matches_path, valid_uv_name,
+    DEFAULT_SIDE_TIMEOUT, METADATA_PATHS, TargetConfigError, is_package_metadata, load_target,
+    matches_path, valid_uv_name,
 )
 from checks.test_edits import in_checkout
 
 
 CHECKS = Path(__file__).resolve().parent
-SIDE_TIMEOUT = 900
 RESULT_LIMIT = 32 * 1024 * 1024
+PAIR_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ET.ParseError)
 OUTPUT_CAPTURE_BYTES = 64 * 1024
 OUTPUT_READ_CHUNK = 8192
 OUTPUT_FINISH_TIMEOUT = 2.0
@@ -232,7 +237,13 @@ def junit_cases(payload, nonce, root, returncode, selected=None):
     record = json.loads(payload)
     if not isinstance(record, dict) or record.get('nonce') != nonce:
         raise ValueError('invalid result stream nonce')
-    cases = record.get('cases')
+    elements, red = case_elements(record.get('cases'), root, selected)
+    if returncode not in (0, 1, 2) or bool(returncode) != red:
+        raise RuntimeError('result stream does not account for the test command exit status')
+    return elements
+
+
+def case_elements(cases, root, selected):
     if not isinstance(cases, list) or not cases:
         raise ValueError('result stream contains no test cases')
     elements = []
@@ -263,9 +274,87 @@ def junit_cases(payload, nonce, root, returncode, selected=None):
             kind, detail = outcome
             red |= kind in ('error', 'failure')
             ET.SubElement(element, kind).text = INVALID_XML.sub('\ufffd', detail)
-    if returncode not in (0, 1, 2) or bool(returncode) != red:
-        raise RuntimeError('result stream does not account for the test command exit status')
-    return elements
+    return elements, red
+
+
+def checkout_commit(checkout):
+    return subprocess.check_output(
+        ['git', 'rev-parse', '--verify', 'HEAD'], cwd=checkout, timeout=300, text=True,
+    ).strip()
+
+
+@dataclass
+class BaseResults:
+    repo: str
+    base_sha: str
+    checks_sha: str
+    input_dir: Path | None = None
+    output_dir: Path | None = None
+    computed: dict = field(default_factory=dict, init=False)
+
+    def identity(self, package):
+        return {
+            'schema': 1, 'repo': self.repo, 'base_sha': self.base_sha,
+            'checks_sha': self.checks_sha, 'package': package,
+        }
+
+    def reuse(self, package, root, selected, limit):
+        if self.input_dir is None:
+            return None
+        path = self.input_dir / f'{package}.json'
+        try:
+            with open(path, 'rb', opener=lambda name, flags: os.open(
+                name, flags | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                payload = stream.read(2 * RESULT_LIMIT + 1)
+            if len(payload) > 2 * RESULT_LIMIT:
+                return None
+            record = json.loads(payload)
+            if (not isinstance(record, dict) or type(record.get('schema')) is not int or
+                    any(record.get(key) != value for key, value in self.identity(package).items())):
+                return None
+            elements, _ = case_elements(record.get('cases'), root, selected)
+            counts = record.get('counts')
+            if (not isinstance(counts, dict) or any(type(count) is not int for count in counts.values())
+                    or counts != Counter(case.attrib['file'] for case in elements)):
+                return None
+            used = len(json.dumps({'nonce': '0' * 64, 'cases': record['cases']}))
+            return (elements, used) if used <= limit else None
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def remember(self, package, elements):
+        if self.output_dir is None:
+            return
+        cases = [
+            {**case.attrib, 'outcomes': [[outcome.tag, outcome.text] for outcome in case]}
+            for case in elements
+        ]
+        cases.sort(key=lambda case: (case['file'], case['classname'], case['name']))
+        self.computed[package] = {
+            **self.identity(package),
+            'cases': cases,
+            'counts': dict(Counter(case['file'] for case in cases)),
+        }
+
+    def publish(self):
+        records, self.computed = self.computed, {}
+        for package, record in records.items():
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=self.output_dir, delete=False,
+                ) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(record, stream, sort_keys=True, separators=(',', ':'))
+                    stream.write('\n')
+                temporary.replace(self.output_dir / f'{package}.json')
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
 
 def uv_invocation(root, package, config):
@@ -539,7 +628,8 @@ def output_tail(log, env=None):
     return tail
 
 
-def run_command(cwd, xml, command, env, deadline, limit, *, root, selected=None, uv_label=None):
+def run_command(cwd, xml, command, env, deadline, limit, *, root, selected=None, uv_label=None,
+                side_timeout=DEFAULT_SIDE_TIMEOUT):
     scratch_parent = xml.parent if uv_label is not None else None
     with tempfile.TemporaryDirectory(prefix='gateway-child-', dir=scratch_parent) as child_directory, \
             ExitStack() as resources:
@@ -554,9 +644,9 @@ def run_command(cwd, xml, command, env, deadline, limit, *, root, selected=None,
         try:
             sink = f'{fd}:{nonce}'
             argv = [arg.replace('{checks}', str(CHECKS)).replace('{junit}', sink) for arg in command]
-            timeout = SIDE_TIMEOUT if deadline is None else deadline - monotonic()
+            timeout = side_timeout if deadline is None else deadline - monotonic()
             if timeout <= 0:
-                raise subprocess.TimeoutExpired(argv, SIDE_TIMEOUT)
+                raise subprocess.TimeoutExpired(argv, side_timeout)
             kwargs = dict(cwd=cwd, env=env, pass_fds=(fd,),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             log = None
@@ -599,7 +689,19 @@ def run_command(cwd, xml, command, env, deadline, limit, *, root, selected=None,
             os.close(fd)
 
 
+_active_base_results: ContextVar[BaseResults | None] = ContextVar('active_base_results', default=None)
+
+
+def run_base_suite(root, xml, command, selected, repo, results):
+    token = _active_base_results.set(results)
+    try:
+        return run_suite(root, xml, command, selected, repo=repo)
+    finally:
+        _active_base_results.reset(token)
+
+
 def run_suite(root, xml, command, selected=None, *, repo=None):
+    base_results = _active_base_results.get()
     root = root.resolve()
     xml = xml.resolve()
     if xml.is_relative_to(root):
@@ -613,9 +715,11 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
 
     uv = config.uv if config is not None else None
     grouped = config is not None and config.packages is not None
+    side_timeout = config.side_timeout_s if config is not None else DEFAULT_SIDE_TIMEOUT
+    timeout_options = {'side_timeout': side_timeout} if side_timeout != DEFAULT_SIDE_TIMEOUT else {}
     deadline = None
     if grouped:
-        deadline = monotonic() + SIDE_TIMEOUT
+        deadline = monotonic() + side_timeout
         if selected is None:
             raise RuntimeError(f'{root.name}: no usable result stream without a package test selection')
         if selected == [] and config.select == 'changed-packages':
@@ -629,6 +733,16 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
     suite = ET.Element('testsuite', name='unittest')
     limit = RESULT_LIMIT
     for done, (cwd, paths) in enumerate(groups.items()):
+        selected_paths = set(paths) if grouped else None
+        if base_results is not None:
+            reused = base_results.reuse(cwd.name, root, selected_paths, limit)
+            if reused is not None:
+                print(f'{root.name}: package {cwd.name}: reused exact base result')
+                cases, used = reused
+                suite.extend(cases)
+                limit -= used
+                continue
+            print(f'{root.name}: package {cwd.name}: running base tests')
         if paths is not None:
             env['GATEWAY_SELECTED_TESTS'] = json.dumps(paths)
         run_cwd, package_command, uv_label = cwd, command, None
@@ -642,18 +756,20 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
         try:
             cases, used = run_command(
                 run_cwd, xml, package_command, env, deadline, limit,
-                root=root, selected=set(paths) if grouped else None, uv_label=uv_label,
+                root=root, selected=selected_paths, uv_label=uv_label, **timeout_options,
             )
         except subprocess.TimeoutExpired as exc:
             if deadline is None:
                 raise
-            elapsed = SIDE_TIMEOUT + (monotonic() - deadline)
+            elapsed = side_timeout + (monotonic() - deadline)
             tail = f'\n{exc.output!r}' if exc.output else ''
             raise PackageTimeout(
                 f'{root.name}: package {cwd.name} timed out '
-                f'(side cap {SIDE_TIMEOUT} s, {elapsed:.0f} s used; '
+                f'(side cap {side_timeout} s, {elapsed:.0f} s used; '
                 f'{done} of {len(groups)} packages done): FAILED{tail}'
             ) from exc
+        if base_results is not None and base_results.output_dir is not None:
+            base_results.remember(cwd.name, cases)
         suite.extend(cases)
         limit -= used
     suite.set('tests', str(len(suite)))
@@ -672,26 +788,14 @@ def test_count_drops(baseline, candidate):
     return sorted(name for name, count in baseline.items() if candidate[name] < count)
 
 
-def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_name=False):
-    repo = repo if require_full_name else qualified_repo(repo)
-    try:
-        config = load_target(repo)
-    except TargetConfigError as exc:
-        print(f'pair failed: {exc}', file=sys.stderr)
-        return 1
-    if config.packages is not None:
-        # Inspect both indexes before either test command can change the checkouts.
-        reject_package_metadata(base)
-        reject_package_metadata(head)
-    approved = bool(approved_patch) and approved_patch == in_checkout(head, base_sha, head_sha)
+def select_pair_tests(base, head, base_sha, head_sha, config):
     selection = {}
     if config.select == 'changed-packages':
         packages = changed_packages(
             base, head, base_sha, head_sha, no_test_paths=config.no_test_paths,
         )
-        if packages is not None and not packages:
-            print('no tests needed: docs-only')
-            return 0
+        if packages == set():
+            return [], []
         selection = {'packages': packages, 'allow_empty': True}
     base_tests = selected_test_files(base, base_sha, config.test_paths, **selection)
     head_tests = selected_test_files(head, head_sha, config.test_paths, **selection)
@@ -705,11 +809,94 @@ def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_n
         head_tests = selected_test_files(head, head_sha, config.test_paths, **selection)
     if selection and selection['packages'] is None and not (base_tests or head_tests):
         raise ValueError('test.paths matched no tracked files in either checkout')
+    return base_tests, head_tests
+
+
+def package_names(paths):
+    names = set()
+    for path in paths:
+        parts = path.split('/', 2)
+        if len(parts) != 3 or parts[0] != 'packages' or not valid_uv_name(parts[1]):
+            raise ValueError(f'invalid selected package test path: {path!r}')
+        names.add(parts[1])
+    return names
+
+
+def list_packages(checkout, repo, base_sha, head_sha):
+    config = load_target(repo)
+    if config.packages is None:
+        raise ValueError('--packages requires a package target')
+    base_tests, head_tests = select_pair_tests(checkout, checkout, base_sha, head_sha, config)
+    base_names = package_names(base_tests)
+    return [
+        {'package': name, 'has_base': name in base_names}
+        for name in sorted(base_names | package_names(head_tests))
+    ]
+
+
+def base_only(checkout, repo, sha, output_dir):
+    repo = qualified_repo(repo)
+    config = load_target(repo)
+    if config.packages is None or checkout_commit(checkout) != sha:
+        raise ValueError('--base-only requires a package checkout at the requested SHA')
+    reject_package_metadata(checkout)
+    checkout = checkout.resolve()
+    selected = selected_test_files(checkout, sha, config.test_paths)
+    groups = group_test_files(checkout, validate_selected_files(checkout, selected))
+    results = BaseResults(repo, sha, checkout_commit(CHECKS), output_dir=output_dir)
+    failed = False
+    with tempfile.TemporaryDirectory(prefix='gateway-base-only-') as directory:
+        for index, (package, tests) in enumerate(groups.items()):
+            try:
+                run_base_suite(checkout, Path(directory) / f'{index}.xml', config.command, tests,
+                               repo, results)
+                results.publish()
+            except PAIR_ERRORS as exc:
+                print(f'base-only: package {package.name}: {exc}', file=sys.stderr)
+                failed = True
+    return int(failed)
+
+
+def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_name=False,
+         package=None):
+    repo = repo if require_full_name else qualified_repo(repo)
+    try:
+        config = load_target(repo)
+    except TargetConfigError as exc:
+        print(f'pair failed: {exc}', file=sys.stderr)
+        return 1
+    if config.packages is not None:
+        # Inspect both indexes before either test command can change the checkouts.
+        reject_package_metadata(base)
+        reject_package_metadata(head)
+    approved = bool(approved_patch) and approved_patch == in_checkout(head, base_sha, head_sha)
+    base_tests, head_tests = select_pair_tests(base, head, base_sha, head_sha, config)
+    if package is not None:
+        if config.packages is None or package not in (
+            package_names(base_tests) | package_names(head_tests)
+        ):
+            raise ValueError(f'package {package!r} is outside the pair selection')
+        prefix = f'packages/{package}/'
+        base_tests = [path for path in base_tests if path.startswith(prefix)]
+        head_tests = [path for path in head_tests if path.startswith(prefix)]
+    if base_tests == head_tests == []:
+        print('no tests needed: docs-only')
+        return 0
+
+    results = None
+    if config.packages is not None:
+        input_dir = os.environ.get('GATEWAY_BASE_RESULTS_IN')
+        if input_dir:
+            if checkout_commit(base) != base_sha:
+                raise ValueError('base result caching requires a checkout at the requested base SHA')
+            results = BaseResults(
+                repo, base_sha, checkout_commit(CHECKS), input_dir=Path(input_dir),
+            )
     try:
         with tempfile.TemporaryDirectory(prefix='gateway-pair-') as directory:
             base_xml = Path(directory) / 'base.xml'
             head_xml = Path(directory) / 'head.xml'
-            baseline = run_suite(base, base_xml, config.command, base_tests, repo=repo)
+            baseline = run_base_suite(base, base_xml, config.command, base_tests, repo, results)
             base_counts = test_counts(base_xml)
             candidate = run_suite(head, head_xml, config.command, head_tests, repo=repo)
             head_counts = test_counts(head_xml)
@@ -733,11 +920,43 @@ def main(base, head, repo, base_sha, head_sha, approved_patch, *, require_full_n
     return int(bool(candidate - baseline or (drops and not approved)))
 
 
+def cli(argv):
+    parser = argparse.ArgumentParser(prog='pair.py')
+    if argv[:1] == ['--base-only']:
+        parser.add_argument('checkout', type=Path)
+        parser.add_argument('repo')
+        parser.add_argument('sha')
+        parser.add_argument('--out', required=True, type=Path)
+        args = parser.parse_args(argv[1:])
+        try:
+            return base_only(args.checkout, args.repo, args.sha, args.out)
+        except PAIR_ERRORS as exc:
+            print(f'base-only failed: {exc}', file=sys.stderr)
+            return 1
+    if argv[:1] == ['--packages']:
+        parser.add_argument('checkout', type=Path)
+        parser.add_argument('repo')
+        parser.add_argument('base_sha')
+        parser.add_argument('head_sha')
+        args = parser.parse_args(argv[1:])
+        print(json.dumps(list_packages(args.checkout, args.repo, args.base_sha, args.head_sha)))
+        return 0
+
+    parser.add_argument('base', type=Path)
+    parser.add_argument('head', type=Path)
+    parser.add_argument('repo')
+    parser.add_argument('base_sha')
+    parser.add_argument('head_sha')
+    parser.add_argument('approved_patch')
+    parser.add_argument('--package')
+    args = parser.parse_args(argv)
+    return main(args.base, args.head, args.repo, args.base_sha, args.head_sha, args.approved_patch,
+                require_full_name=True, package=args.package)
+
+
 if __name__ == '__main__':
     try:
-        _, base, head, repo, base_sha, head_sha, approved_patch = sys.argv
-        raise SystemExit(main(Path(base), Path(head), repo, base_sha, head_sha, approved_patch,
-                              require_full_name=True))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, ET.ParseError) as exc:
+        raise SystemExit(cli(sys.argv[1:]))
+    except PAIR_ERRORS as exc:
         print(f'pair failed: {str(exc)!r}', file=sys.stderr)
         raise SystemExit(2)

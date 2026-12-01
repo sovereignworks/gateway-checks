@@ -140,7 +140,17 @@ def write_ini(ini, options, python_paths):
                     print(f'    {line}', file=stream)
 
 
-def pytest_argv(root, ini, names, paths, deselect=()):
+def xdist_arguments(root):
+    # This runs in the package venv before adding target source directories to sys.path.
+    reject_checkout_plugin(root, 'xdist', find_spec('xdist'))
+    try:
+        import_module('xdist')
+    except ImportError:
+        return ()
+    return ('-p', 'checks.pytest_junit', '-n', 'auto', '--dist', 'loadgroup')
+
+
+def pytest_argv(root, ini, names, paths, deselect=(), *, xdist=()):
     argv = [
         '-c', str(ini), '--rootdir', str(root), '--confcutdir', str(root),
         '--import-mode=importlib', '-p', 'no:cacheprovider',
@@ -148,7 +158,7 @@ def pytest_argv(root, ini, names, paths, deselect=()):
     for name in names:
         argv.extend(('-p', name))
     argv.extend(f'--deselect={node}' for node in deselect)
-    return [*argv, '--', *paths]
+    return [*argv, *xdist, '--', *paths]
 
 
 def load_root_conftest(root, manager):
@@ -164,13 +174,14 @@ def load_root_conftest(root, manager):
     manager.register(module, str(path))
 
 
-def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None):
+def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, worker=False):
     pytest_root = root if pytest_root is None else pytest_root
     sources = [str(path) for path in source_paths]
 
     class StreamPlugin:
         def __init__(self):
             self.cases = {}
+            self.original_nodeids = {}
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_load_initial_conftests(self):
@@ -187,22 +198,50 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None):
                 # The package confcutdir excludes the protected checkout-wide hooks.
                 load_root_conftest(root, early_config.pluginmanager)
 
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_collection_modifyitems(self, items):
+            if worker:
+                # Capture identities before loadgroup appends its scheduling suffix.
+                self.original_nodeids = {id(item): item.nodeid for item in items}
+
+        @pytest.hookimpl(tryfirst=True)
         def pytest_collection_finish(self, session):
             try:
                 validate_collection(root, selected, {item.path for item in session.items})
             except ValueError as exc:
+                if worker:
+                    session.config.workeroutput['gateway_collection_error'] = str(exc)
                 raise pytest.UsageError(str(exc)) from exc
+
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_testnodedown(self, node):
+            # xdist sends workeroutput on session finish, including on a worker UsageError.
+            message = getattr(node, 'workeroutput', {}).get('gateway_collection_error')
+            if message:
+                raise pytest.UsageError(message)
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
             outcome = yield
             report = outcome.get_result()
+            nodeid = self.original_nodeids.get(id(item), item.nodeid)
             file = item.path.relative_to(root).as_posix()
             local_file = item.path.relative_to(pytest_root).as_posix()
-            case = self.cases.setdefault(item.nodeid, {
+            report.gateway_case = (nodeid, file, nodeid.removeprefix(local_file + '::'))
+
+        def pytest_runtest_logreport(self, report):
+            if worker:
+                return
+            identity = getattr(report, 'gateway_case', None)
+            if identity is None:
+                if getattr(report, 'node', None) is not None:
+                    raise pytest.UsageError('xdist report has no collected test identity')
+                return
+            nodeid, file, name = identity
+            case = self.cases.setdefault(nodeid, {
                 'file': file,
                 'classname': file.removesuffix('.py').replace('/', '.'),
-                'name': item.nodeid.removeprefix(local_file + '::'),
+                'name': name,
                 'outcomes': [],
             })
             if report.failed:
@@ -214,10 +253,8 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None):
     return StreamPlugin()
 
 
-def main(sink):
-    fd, nonce = sink.split(':', 1)
+def pytest_locations(config):
     pytest_root = root = Path.cwd().resolve()
-    config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
     if config.packages is not None:
         checkout = os.environ.get('GATEWAY_CHECKOUT_ROOT')
         if not checkout:
@@ -234,10 +271,10 @@ def main(sink):
         if package_dir is not None:
             os.chdir(pytest_root)
     paths = selected_files(root, os.environ.get('GATEWAY_SELECTED_TESTS'))
-    prefix = pytest_root.relative_to(root)
-    arguments = [Path(path).relative_to(prefix).as_posix() for path in paths]
-    configure_environment(os.environ)
+    return root, pytest_root, paths
 
+
+def pytest_source_paths(root, pytest_root):
     checkout_source_paths = package_source_paths(root)
     source_paths = checkout_source_paths
     if pytest_root != root:
@@ -246,17 +283,52 @@ def main(sink):
             path for path in checkout_source_paths
             if path.is_relative_to(pytest_root) and path.resolve().is_relative_to(pytest_root)
         ]
+    return source_paths, checkout_source_paths
+
+
+def pytest_addoption(pluginmanager):
+    # xdist forwards argv to workers. It creates a new plugin manager in each worker.
+    if not os.environ.get('PYTEST_XDIST_WORKER'):
+        return
+
+    import pytest
+
+    config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
+    root, pytest_root, paths = pytest_locations(config)
+    source_paths, checkout_source_paths = pytest_source_paths(root, pytest_root)
+    _, python_paths, names, _ = pytest_settings(config, root, pytest_root)
+    for module in runner_plugins(root, names, [*python_paths, *checkout_source_paths]):
+        if not pluginmanager.is_registered(module):
+            pluginmanager.register(module)
+    pluginmanager.register(
+        stream_plugin(pytest, root, set(paths), source_paths, pytest_root=pytest_root, worker=True),
+        'gateway-worker-stream',
+    )
+
+
+def main(sink):
+    fd, nonce = sink.split(':', 1)
+    config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
+    root, pytest_root, paths = pytest_locations(config)
+    prefix = pytest_root.relative_to(root)
+    arguments = [Path(path).relative_to(prefix).as_posix() for path in paths]
+    configure_environment(os.environ)
+
+    source_paths, checkout_source_paths = pytest_source_paths(root, pytest_root)
     options, python_paths, names, deselect = pytest_settings(config, root, pytest_root)
 
     import pytest
 
+    xdist = xdist_arguments(root) if os.environ.get('GATEWAY_PYTEST_PACKAGE_DIR') else ()
+    if xdist:
+        names = tuple(dict.fromkeys(('xdist.plugin', *names)))
     extra_plugins = runner_plugins(root, names, [*python_paths, *checkout_source_paths])
     plugin = stream_plugin(pytest, root, set(paths), source_paths, pytest_root=pytest_root)
     with tempfile.TemporaryDirectory(prefix='gateway-pytest-') as directory:
         ini = Path(directory) / 'pytest.ini'
         write_ini(ini, options, python_paths)
         # Register the verified modules before -p can resolve a setuptools entry-point alias.
-        argv = pytest_argv(pytest_root, ini, names, arguments, deselect)
+        argv = pytest_argv(pytest_root, ini, names, arguments, deselect, xdist=xdist)
         result = pytest.main(argv, plugins=[*extra_plugins, plugin])
     if result in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
         with os.fdopen(int(fd), 'w', encoding='utf-8') as stream:
