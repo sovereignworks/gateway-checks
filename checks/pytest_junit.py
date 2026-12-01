@@ -36,7 +36,13 @@ def validate_selected_files(root, names):
     return sorted(set(names))
 
 
-def group_test_files(root, paths):
+def group_test_files(root, paths, *, package_settings=None):
+    deselected_files = {
+        root / 'packages' / name / entry
+        for name, settings in (package_settings or {}).items()
+        for entry in settings.deselect
+        if '::' not in entry
+    }
     groups = {}
     for name in paths:
         parts = Path(name).parts
@@ -45,6 +51,8 @@ def group_test_files(root, paths):
         package = root.joinpath(*parts[:2])
         if not (root / name).resolve().is_relative_to(package):
             raise ValueError(f'selected pytest file resolves outside its package: {name!r}')
+        if root / name in deselected_files:
+            continue
         groups.setdefault(package, []).append(name)
     return groups
 
@@ -194,7 +202,7 @@ def pytest_argv(root, ini, names, paths, deselect=(), *, xdist=()):
     ]
     for name in names:
         argv.extend(('-p', name))
-    argv.extend(f'--deselect={node}' for node in deselect)
+    argv.extend(f'--deselect={node}' for node in deselect if '::' in node)
     return [*argv, *xdist, '--', *paths]
 
 
