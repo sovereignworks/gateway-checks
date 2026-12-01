@@ -13,6 +13,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks.targets import load_target
 
+WORKER_PLUGIN = 'checks.pytest_junit_worker'
+TRUSTED_WORKER_PLUGIN = Path(__file__).resolve().with_name('pytest_junit_worker.py')
+
 
 def selected_files(root, selection):
     if selection is None:
@@ -147,7 +150,41 @@ def xdist_arguments(root):
         import_module('xdist')
     except ImportError:
         return ()
-    return ('-p', 'checks.pytest_junit', '-n', 'auto', '--dist', 'loadgroup')
+    return ('-n', 'auto', '--dist', 'loadgroup')
+
+
+def preload_worker_plugin(channel, name, worker_path):
+    # Execnet runs this function's source before xdist starts pytest in the worker.
+    from importlib.util import module_from_spec, spec_from_file_location
+    import os
+    from pathlib import Path
+    import sys
+
+    import pytest
+
+    worker_file = Path(worker_path)
+    modules = (
+        ('checks', worker_file.with_name('__init__.py')),
+        ('checks.targets', worker_file.with_name('targets.py')),
+        ('checks.pytest_junit', worker_file.with_name('pytest_junit.py')),
+        (name, worker_file),
+    )
+    for module_name, path in modules:
+        module = sys.modules.get(module_name)
+        origin = path if module is None else getattr(module, '__file__', None)
+        if origin is None or Path(origin).resolve() != path:
+            raise pytest.UsageError(f'xdist worker requires trusted module {module_name!r} at {path}')
+        if module is None:
+            spec = spec_from_file_location(module_name, path)
+            module = module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+            parent, _, attribute = module_name.rpartition('.')
+            if parent:
+                setattr(sys.modules[parent], attribute, module)
+
+    module._trusted_worker_file = worker_file
+    os.environ['PYTEST_PLUGINS'] = name
 
 
 def pytest_argv(root, ini, names, paths, deselect=(), *, xdist=()):
@@ -182,6 +219,8 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
         def __init__(self):
             self.cases = {}
             self.original_nodeids = {}
+            self.collection_errors = []
+            self.internal_errors = []
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_load_initial_conftests(self):
@@ -214,11 +253,33 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
                 raise pytest.UsageError(str(exc)) from exc
 
         @pytest.hookimpl(optionalhook=True)
-        def pytest_testnodedown(self, node):
+        def pytest_xdist_newgateway(self, gateway):
+            gateway.remote_exec(
+                preload_worker_plugin, name=WORKER_PLUGIN, worker_path=str(TRUSTED_WORKER_PLUGIN),
+            ).waitclose()
+
+        @pytest.hookimpl(optionalhook=True, specname='pytest_testnodedown')
+        def pytest_xdist_worker_down(self, error):
+            # Worker option parsing happens before xdist can send workeroutput.
+            if error is not None and 'Gateway xdist worker plugin path check failed' in str(error):
+                raise pytest.UsageError(str(error))
+
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_testnodedown(self, node, error=None):
+            if error is not None:
+                self.pytest_xdist_worker_down(error)
             # xdist sends workeroutput on session finish, including on a worker UsageError.
             message = getattr(node, 'workeroutput', {}).get('gateway_collection_error')
             if message:
                 raise pytest.UsageError(message)
+
+        def pytest_collectreport(self, report):
+            if not worker and report.failed:
+                self.collection_errors.append(getattr(report, 'longreprtext', ''))
+
+        def pytest_internalerror(self, excrepr):
+            if not worker:
+                self.internal_errors.append(str(excrepr))
 
         @pytest.hookimpl(hookwrapper=True)
         def pytest_runtest_makereport(self, item, call):
@@ -286,26 +347,6 @@ def pytest_source_paths(root, pytest_root):
     return source_paths, checkout_source_paths
 
 
-def pytest_addoption(pluginmanager):
-    # xdist forwards argv to workers. It creates a new plugin manager in each worker.
-    if not os.environ.get('PYTEST_XDIST_WORKER'):
-        return
-
-    import pytest
-
-    config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
-    root, pytest_root, paths = pytest_locations(config)
-    source_paths, checkout_source_paths = pytest_source_paths(root, pytest_root)
-    _, python_paths, names, _ = pytest_settings(config, root, pytest_root)
-    for module in runner_plugins(root, names, [*python_paths, *checkout_source_paths]):
-        if not pluginmanager.is_registered(module):
-            pluginmanager.register(module)
-    pluginmanager.register(
-        stream_plugin(pytest, root, set(paths), source_paths, pytest_root=pytest_root, worker=True),
-        'gateway-worker-stream',
-    )
-
-
 def main(sink):
     fd, nonce = sink.split(':', 1)
     config = load_target(os.environ.get('GATEWAY_TARGET_REPO', ''))
@@ -330,6 +371,10 @@ def main(sink):
         # Register the verified modules before -p can resolve a setuptools entry-point alias.
         argv = pytest_argv(pytest_root, ini, names, arguments, deselect, xdist=xdist)
         result = pytest.main(argv, plugins=[*extra_plugins, plugin])
+    if plugin.internal_errors:
+        return int(pytest.ExitCode.INTERNAL_ERROR)
+    if plugin.collection_errors:
+        return int(pytest.ExitCode.INTERRUPTED)
     if result in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
         with os.fdopen(int(fd), 'w', encoding='utf-8') as stream:
             json.dump({'nonce': nonce, 'cases': list(plugin.cases.values())}, stream)

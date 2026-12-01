@@ -98,11 +98,25 @@ class PairSpeedTests(unittest.TestCase):
                 if available:
                     self.assertEqual(argv[argv.index('-n'):argv.index('--')],
                                      ['-n', 'auto', '--dist', 'loadgroup'])
-                    self.assertIn('checks.pytest_junit', argv)
+                    self.assertEqual(
+                        [name for flag, name in zip(argv, argv[1:]) if flag == '-p'],
+                        ['no:cacheprovider'],
+                    )
+                    pytest = SimpleNamespace(hookimpl=lambda **kwargs: lambda method: method)
+                    controller = pytest_junit.stream_plugin(pytest, self.checkout, {TEST_FILE}, [])
+                    gateway = unittest.mock.Mock()
+                    controller.pytest_xdist_newgateway(gateway)
+                    worker_file = Path(pytest_junit.__file__).resolve().parent / 'pytest_junit_worker.py'
+                    gateway.remote_exec.assert_called_once_with(
+                        pytest_junit.preload_worker_plugin,
+                        name='checks.pytest_junit_worker',
+                        worker_path=str(worker_file),
+                    )
+                    gateway.remote_exec.return_value.waitclose.assert_called_once_with()
                 else:
                     self.assertNotIn('-n', argv)
                     self.assertNotIn('--dist', argv)
-                    self.assertNotIn('checks.pytest_junit', argv)
+                    self.assertNotIn('checks.pytest_junit_worker', argv)
                 self.assertEqual(argv[-2:], ['--', TEST_FILE])
 
     def test_exact_base_result_bypasses_test_command(self):
