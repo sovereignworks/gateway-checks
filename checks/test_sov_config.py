@@ -20,10 +20,10 @@ SOV_REPO = 'sovereignworks/sov'
 PROVENANCE_NOTE = 'RM tick pair_stage.sh extras(), proven 11-03..11-24'
 
 EXPECTED_SOV_EXTRAS = {
-    'sov-jobs': ('store', 'native-v2', 'dev'),
+    'sov-jobs': ('store', 'native-v2', 'dev', 'postgres'),
     'sov-build': ('dev', 'server'),
     'sov-agent': ('dev', 'server'),
-    'sov-agile': ('dev', 'server'),
+    'sov-agile': ('dev', 'server', 'mcp-test'),
     'sov-qual': ('test',),
     'sov-env': ('dev', 'server', 'lite'),
     'sov-works': ('test',),
