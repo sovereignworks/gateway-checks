@@ -109,6 +109,7 @@ markers = [
 [test.packages."sov-qual"]
 uv_extras = ["test"]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 
 [test.packages."sov-secrets"]
 uv_extras = ["dev"]
