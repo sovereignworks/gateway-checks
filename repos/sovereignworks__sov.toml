@@ -46,7 +46,11 @@ uv_extras = ["dev"]
 
 [test.packages."sov-build"]
 uv_extras = ["dev", "server"]
-deselect = ["tests/test_qual_docker_live.py::test_qual_live_docker_container_cycle"]
+# tests/test_fast_gate.py: dies with land_change; delete test + tools/fast_gate together at the freeze (964029f6)
+deselect = [
+    "tests/test_qual_docker_live.py::test_qual_live_docker_container_cycle",
+    "tests/test_fast_gate.py",
+]
 markers = [
     "unit: isolated test with a one second budget",
     "integration: real DB or process test with a ten second budget",
@@ -101,6 +105,15 @@ pythonpath = ["."]
 
 [test.packages."sov-ops"]
 uv_extras = ["dev"]
+# tests/dumont/test_dumont_*.py (6): red by design until sov_ops.dumont exists (DUMONT, ec13d5b9); remove when it lands
+deselect = [
+    "tests/dumont/test_dumont_batching.py",
+    "tests/dumont/test_dumont_behaviour.py",
+    "tests/dumont/test_dumont_conditions.py",
+    "tests/dumont/test_dumont_determinism.py",
+    "tests/dumont/test_dumont_idle_watcher.py",
+    "tests/dumont/test_dumont_interface.py",
+]
 markers = [
     "serial: requires exclusive execution",
     "real_postgres: disposable real PostgreSQL; skipped means never ran",

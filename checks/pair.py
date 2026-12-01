@@ -725,7 +725,9 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
         if selected == [] and config.select == 'changed-packages':
             groups = {}
         else:
-            groups = group_test_files(root, validate_selected_files(root, selected))
+            groups = group_test_files(
+                root, validate_selected_files(root, selected), package_settings=config.packages,
+            )
         env['GATEWAY_CHECKOUT_ROOT'] = str(root)
     else:
         groups = {root: selected}
@@ -842,7 +844,9 @@ def base_only(checkout, repo, sha, output_dir):
     reject_package_metadata(checkout)
     checkout = checkout.resolve()
     selected = selected_test_files(checkout, sha, config.test_paths)
-    groups = group_test_files(checkout, validate_selected_files(checkout, selected))
+    groups = group_test_files(
+        checkout, validate_selected_files(checkout, selected), package_settings=config.packages,
+    )
     results = BaseResults(repo, sha, checkout_commit(CHECKS), output_dir=output_dir)
     failed = False
     with tempfile.TemporaryDirectory(prefix='gateway-base-only-') as directory:
