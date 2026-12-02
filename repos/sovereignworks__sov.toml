@@ -105,6 +105,9 @@ pythonpath = ["."]
 
 [test.packages."sov-ops"]
 uv_extras = ["dev"]
+timeout = 300
+timeout_method = "thread"
+plugins = ["pytest_timeout"]
 # tests/dumont/test_dumont_*.py (6): red by design until sov_ops.dumont exists (DUMONT, ec13d5b9); remove when it lands
 deselect = [
     "tests/dumont/test_dumont_batching.py",
