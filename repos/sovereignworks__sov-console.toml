@@ -1,9 +1,9 @@
 [test]
 command = ["python3", "-I", "-B", "-W", "error", "{checks}/unittest_junit.py", "{junit}"]
-paths = ["tests/test_*.py"]
+paths = ["tests/**/test_*.py"]
 
 [protected]
-paths = [".sov-qa/**", "rules/**", "**/uv.lock", "**/requirements*.txt", "**/package*.json"]
+paths = []
 
 [runner]
 label = "gateway"

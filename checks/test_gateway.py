@@ -111,8 +111,7 @@ class TargetRepos(unittest.TestCase):
             for path in (filename, f'packages/demo/{filename}'):
                 with self.subTest(path=path):
                     self.assertTrue(config.is_protected(path))
-                    self.assertFalse(legacy.is_protected(path))
-
+                    self.assertTrue(legacy.is_protected(path))
     def test_config_cannot_disable_defaults(self):
         for field in ('inherit_defaults = false', 'disable_defaults = true'):
             with self.subTest(field=field):
