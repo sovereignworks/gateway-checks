@@ -1,0 +1,12 @@
+[test]
+command = ["python3", "-I", "-B", "-W", "error", "{checks}/unittest_junit.py", "{junit}"]
+paths = ["tests/test_*.py"]
+
+[protected]
+paths = [".sov-qa/**", "rules/**"]
+
+[runner]
+label = "gateway"
+
+[approvals]
+dir = "approvals/sovereignworks__sov-console"
