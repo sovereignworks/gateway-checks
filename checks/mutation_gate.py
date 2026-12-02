@@ -43,7 +43,7 @@ def changed_python_lines(repo: Path, base: str, head: str) -> dict[str, set[int]
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{4,64}", revision):
             raise ValueError("expected_commit_sha")
     result = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--no-color", "-U0", "--diff-filter=AM",
+        ["git", "-C", str(repo), "diff", "--no-color", "--no-renames", "-U0", "--diff-filter=AM",
          base, head, "--", "*.py"],
         capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
         check=True, shell=False,
@@ -75,7 +75,10 @@ def find_guard_targets(source: str, changed_lines: set[int]) -> list[tuple[str, 
     return sorted(
         (KINDS[type(node)], node.lineno, node.col_offset)
         for node in ast.walk(ast.parse(source))
-        if type(node) in KINDS and node.lineno in changed_lines
+        if type(node) in KINDS and any(
+            line in changed_lines
+            for line in range(node.lineno, (getattr(node, "end_lineno", None) or node.lineno) + 1)
+        )
     )
 
 

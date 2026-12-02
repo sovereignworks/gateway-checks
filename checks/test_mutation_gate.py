@@ -97,6 +97,54 @@ class RunTests(unittest.TestCase):
     def test_stopped(self):
         self.assertEqual(app.run(False), "done")
 """
+MULTI_BASE = """def add(x, y):
+    return x + y
+
+
+def check(x, y):
+    if (
+        x > 0
+        and y > 0
+    ): raise ValueError("bad")
+    return x + y
+"""
+MULTI_HEAD = MULTI_BASE.replace("and y > 0", "and y > 1")
+MULTI_WEAK = """import unittest
+
+import app
+
+
+class CheckTests(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(app.add(2, 3), 5)
+"""
+MULTI_STRONG = """import unittest
+
+import app
+
+
+class CheckTests(unittest.TestCase):
+    def test_boundary_rejected(self):
+        with self.assertRaises(ValueError):
+            app.check(1, 2)
+
+    def test_boundary_allowed(self):
+        self.assertEqual(app.check(1, 1), 2)
+"""
+RENAME_BASE = "".join(
+    f"def h{i}(v): return v + {i}\n" for i in range(12)
+) + "def helper_a(v): return v\n" + 'def check(x):\n    if x < 0:\n        raise ValueError("neg")\n    return x\n'
+RENAME_HEAD = RENAME_BASE.replace("if x < 0:", "if x < 1:")
+RENAME_WEAK = """import unittest
+
+import new_mod as app
+
+
+class CheckTests(unittest.TestCase):
+    def test_helper_returned(self):
+        self.assertEqual(app.helper_a(1), 1)
+"""
+RENAME_STRONG = STRONG_TEST.replace("import app", "import new_mod as app")
 
 
 class MutationGateTests(unittest.TestCase):
@@ -140,6 +188,21 @@ class MutationGateTests(unittest.TestCase):
             {"app.py": BASE_APP, "test_app.py": test_source},
             {"app.py": STRONG_APP, "test_app.py": test_source},
         )
+
+    def _rename_repo(self, root, test_source):
+        repo = root / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        self._git(repo, "config", "user.name", "Mutation Gate Tests")
+        self._git(repo, "config", "user.email", "mutation-gate@example.invalid")
+        self._write(repo, "old_mod.py", RENAME_BASE)
+        self._write(repo, "test_app.py", test_source)
+        base = self._commit(repo, "base")
+        self._git(repo, "mv", "old_mod.py", "new_mod.py")
+        self._write(repo, "new_mod.py", RENAME_HEAD)
+        head = self._commit(repo, "head")
+        self.assertNotEqual(base, head)
+        return repo, base, head
 
     def test_changed_guard_killed_and_original_restored(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,6 +350,50 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(payload["survived"][0]["file"], "app.py")
             self.assertEqual(payload["survived"][0]["kind"], "raise")
             self.assertEqual(payload["survived"][0]["line"], 3)
+
+    def test_multiline_if_continuation_line_change_is_mutated(self):
+        for source, expect_ok in ((MULTI_WEAK, False), (MULTI_STRONG, True)):
+            with self.subTest(expect_ok=expect_ok):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo, base, head = self._repo(
+                        Path(tmp),
+                        {"app.py": MULTI_BASE, "test_app.py": source},
+                        {"app.py": MULTI_HEAD, "test_app.py": source},
+                    )
+                    result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
+                    self.assertGreaterEqual(result["mutants"], 1)
+                    self.assertEqual(result["ok"], expect_ok)
+                    if expect_ok:
+                        self.assertGreaterEqual(result["killed"], 1)
+                        self.assertEqual(result["survived"], [])
+                    else:
+                        self.assertGreaterEqual(len(result["survived"]), 1)
+                        self.assertEqual(result["survived"][0]["file"], "app.py")
+                        self.assertEqual(result["survived"][0]["kind"], "if")
+
+    def test_renamed_and_edited_file_is_mutated(self):
+        for source, expect_ok in ((RENAME_WEAK, False), (RENAME_STRONG, True)):
+            with self.subTest(expect_ok=expect_ok):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo, base, head = self._rename_repo(Path(tmp), source)
+                    name_status = self._git(
+                        repo, "diff", "-M", "--name-status", base, head).stdout
+                    self.assertTrue(
+                        any(line.startswith("R") for line in name_status.splitlines()),
+                        name_status,
+                    )
+                    result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
+                    self.assertGreaterEqual(result["mutants"], 1)
+                    self.assertIn("new_mod.py", result["files"])
+                    self.assertEqual(result["ok"], expect_ok)
+                    if expect_ok:
+                        self.assertGreaterEqual(result["killed"], 1)
+                        self.assertEqual(result["killed"], result["mutants"])
+                        self.assertEqual(result["survived"], [])
+                    else:
+                        self.assertGreaterEqual(len(result["survived"]), 1)
+                        self.assertTrue(any(
+                            item["file"] == "new_mod.py" for item in result["survived"]))
 
 
 if __name__ == "__main__":
