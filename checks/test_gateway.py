@@ -313,13 +313,18 @@ class TargetRepos(unittest.TestCase):
         self.assertEqual(test_command(SOV_REPO)[-2:], ['{checks}/pytest_junit.py', '{junit}'])
         self.assertEqual(config['test']['plugins'], [])
         self.assertEqual(config['test']['packages']['sov-agile']['plugins'], ['pytest_timeout'])
+        self.assertEqual(config['test']['packages']['sov-ops']['plugins'], ['pytest_timeout'])
         target = load_target(SOV_REPO)
         self.assertEqual(target.plugins, ())
         self.assertEqual(target.packages['sov-agile'].plugins, ('pytest_timeout',))
+        self.assertEqual(target.packages['sov-ops'].plugins, ('pytest_timeout',))
         self.assertEqual(target.packages['sov-works'].plugins, ())
         for name, settings in target.packages.items():
             with self.subTest(package=name):
-                self.assertEqual(settings.plugins, ('pytest_timeout',) if name == 'sov-agile' else ())
+                expected_plugins = (
+                    ('pytest_timeout',) if name == 'sov-agile' or name == 'sov-ops' else ()
+                )
+                self.assertEqual(settings.plugins, expected_plugins)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             self.assertEqual(pytest_settings(target, root, root / 'packages/sov-agile')[2], ('pytest_timeout',))
