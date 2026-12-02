@@ -35,6 +35,8 @@ EXCLUDED_CASES = [
     (REPO, [""]),
     (REPO, []),
 ]
+DEPENDENCY_FILES = ["pyproject.toml", "pkg/pyproject.toml", "uv.lock", "requirements.txt",
+                    "requirements-dev.txt", "package.json", "ui/package-lock.json"]
 
 
 def _call_fn(calls, verdict="APPROVE"):
@@ -261,6 +263,57 @@ class TokenTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             handler.redirect_request(None, None, 302, "Found", {}, "https://example.invalid/")
         self.assertEqual(str(caught.exception), "broker_redirect_refused")
+
+
+class Hardening1618Tests(unittest.TestCase):
+    def test_previous_excluded_path_blocks_eligibility(self):
+        result = cfr.check_autonomous_eligible(
+            "sovereignworks/sov-agent", ["docs/moved.yml"],
+            previous_files=[".github/workflows/ci.yml"])
+        self.assertIs(result["eligible"], False)
+        self.assertIn("excluded_path:.github/workflows/ci.yml", result["reasons"])
+
+    def test_previous_excluded_path_never_invokes_call_fn(self):
+        calls = []
+        with self.assertRaises(PermissionError) as caught:
+            cfr.run_cross_family_review(
+                "sovereignworks/sov-agent", HEAD_SHA, ["docs/moved.yml"], "diff",
+                code_author_family="codex", test_author_family="muse",
+                broker_url="https://broker.invalid", token_file=None,
+                call_fn=_call_fn(calls), previous_files=[".github/workflows/ci.yml"])
+        self.assertIs(str(caught.exception).startswith("human_review_required"), True)
+        self.assertEqual(calls, [])
+
+    def test_main_previous_excluded_path_returns_one_without_broker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            diff = pathlib.Path(tmp) / "change.diff"
+            diff.write_text("diff", encoding="utf-8")
+            payload = {"verdict": "APPROVE", "findings": [], "summary": "ok"}
+            broker = mock.MagicMock(return_value=(payload, "call-995"))
+            argv = _argv(diff, ["docs/moved.yml"])
+            argv.extend(["--previous-file", ".github/workflows/ci.yml"])
+            with mock.patch.object(cfr, "_broker_review", broker):
+                code, out = _invoke_main(argv)
+            self.assertEqual(code, 1)
+            self.assertIs(out["ok"], False)
+            self.assertEqual(out["verdict"], "INVALID")
+            self.assertEqual(broker.call_count, 0)
+
+    def test_dependency_files_fail_eligibility(self):
+        for path in DEPENDENCY_FILES:
+            with self.subTest(path=path):
+                result = cfr.check_autonomous_eligible(REPO, [path])
+                self.assertIs(result["eligible"], False)
+                self.assertIn("excluded_path:" + path, result["reasons"])
+
+    def test_dependency_files_never_invoke_call_fn(self):
+        for path in DEPENDENCY_FILES:
+            with self.subTest(path=path):
+                calls = []
+                with self.assertRaises(PermissionError) as caught:
+                    _run_review([path], _call_fn(calls))
+                self.assertIs(str(caught.exception).startswith("human_review_required"), True)
+                self.assertEqual(calls, [])
 
 
 class CliTests(unittest.TestCase):

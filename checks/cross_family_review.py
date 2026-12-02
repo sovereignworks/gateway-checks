@@ -1,5 +1,6 @@
 """Fail-closed, cross-family review gate using only the standard library."""
 import argparse
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -36,7 +37,7 @@ def normalize_family(name: str) -> str:
     raise ValueError('unknown_model_family')
 
 
-def check_autonomous_eligible(repo: str, changed_files: list[str]) -> dict:
+def check_autonomous_eligible(repo: str, changed_files: list[str], *, previous_files=()) -> dict:
     reasons = []
     valid_repo = (isinstance(repo, str) and '..' not in repo
                   and re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+', repo))
@@ -46,16 +47,23 @@ def check_autonomous_eligible(repo: str, changed_files: list[str]) -> dict:
         reasons.append('excluded_repo_sov_qa')
     if not isinstance(changed_files, list) or not changed_files:
         reasons.append('no_changed_files')
-    else:
-        for path in changed_files:
+    if not isinstance(previous_files, (list, tuple)):
+        reasons.append('invalid_changed_path')
+    for paths in (changed_files if isinstance(changed_files, list) else (),
+                  previous_files if isinstance(previous_files, (list, tuple)) else ()):
+        for path in paths:
             if (not isinstance(path, str) or not path or '\\' in path
                     or ':' in path or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in path)
                     or any(part in ('', '.', '..') for part in path.split('/'))):
                 reasons.append('invalid_changed_path')
                 continue
+            name = path.rsplit('/', 1)[-1].lower()
             if (path.split('/')[0] in ('.github', '.sov-qa', 'sov_qa', 'rules')
-                    or path.endswith('CODEOWNERS')):
-                reasons.append('excluded_path: ' + path)
+                    or path.endswith('CODEOWNERS')
+                    or name in ('pyproject.toml', 'uv.lock')
+                    or fnmatchcase(name, 'requirements*.txt')
+                    or fnmatchcase(name, 'package*.json')):
+                reasons.append('excluded_path:' + path)
     return {'eligible': not reasons, 'reasons': list(dict.fromkeys(reasons))}
 
 
@@ -206,10 +214,10 @@ def _parse_review(response):
 def run_cross_family_review(repo, head_sha, changed_files, diff_text, *,
                             code_author_family, test_author_family=None, broker_url,
                             token_file=None, lanes=DEFAULT_REVIEW_LANES,
-                            deadline_s=180, call_fn=None) -> dict:
+                            deadline_s=180, call_fn=None, previous_files=()) -> dict:
     if not isinstance(head_sha, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', head_sha):
         raise ValueError('invalid_head_sha')
-    eligibility = check_autonomous_eligible(repo, changed_files)
+    eligibility = check_autonomous_eligible(repo, changed_files, previous_files=previous_files)
     if not eligibility['eligible']:
         raise PermissionError('human_review_required: ' + '; '.join(eligibility['reasons']))
     lane = select_reviewer_lane(code_author_family, test_author_family, changed_files, lanes)
@@ -248,6 +256,7 @@ def main(argv=None) -> int:
     for name in ('repo', 'head-sha', 'diff-file', 'code-author-family', 'broker-url'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--changed-file', action='append', default=[])
+    parser.add_argument('--previous-file', dest='previous_files', action='append', default=[])
     parser.add_argument('--test-author-family')
     parser.add_argument('--token-file')
     parser.add_argument('--deadline-s', type=float, default=180)
