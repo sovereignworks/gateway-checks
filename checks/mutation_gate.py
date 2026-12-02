@@ -16,6 +16,10 @@ KINDS = {ast.Raise: "raise", ast.If: "if", ast.While: "while"}
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
+def _has_assertion_failure(stdout: str, stderr: str) -> bool:
+    return re.search(r"(?m)^FAIL:\s+", stdout + "\n" + stderr) is not None
+
+
 def _relative_path(raw):
     if raw.startswith('"'):
         raw = ast.literal_eval(raw).encode("latin1").decode("utf-8", "surrogateescape")
@@ -130,7 +134,10 @@ def _file_path(repo, relative):
 
 def run_mutation_gate(repo: Path, base: str, head: str, test_cmd: list[str], *,
                       timeout_s: float = 120.0, max_mutants: int = 200) -> dict:
-    summary = {"ok": False, "mutants": 0, "killed": 0, "survived": [], "files": []}
+    summary = {
+        "ok": False, "mutants": 0, "killed": 0,
+        "survived": [], "crashed": [], "files": [],
+    }
     try:
         if (not isinstance(test_cmd, list) or not test_cmd
                 or any(not isinstance(arg, str) or "\x00" in arg for arg in test_cmd)
@@ -157,7 +164,10 @@ def run_mutation_gate(repo: Path, base: str, head: str, test_cmd: list[str], *,
         if len(targets) > max_mutants:
             return dict(summary, error="mutant_limit_exceeded")
         if not targets:
-            return {"ok": True, "mutants": 0, "killed": 0, "survived": [], "files": []}
+            return {
+                "ok": True, "mutants": 0, "killed": 0,
+                "survived": [], "crashed": [], "files": [],
+            }
         # Require the requested HEAD and an unchanged tracked working tree.
         actual = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
@@ -204,24 +214,32 @@ def run_mutation_gate(repo: Path, base: str, head: str, test_cmd: list[str], *,
             if path.read_bytes() != originals[relative]:
                 raise ValueError("source_changed_during_gate")
             mutated = apply_mutation(sources[relative], kind, line, column)
+            mutant = {
+                "file": relative, "kind": kind, "line": line,
+                "code": sources[relative].splitlines()[line - 1].strip()[:110],
+            }
             try:
                 path.write_bytes(mutated.encode("utf-8"))
                 clear_bytecode()
                 try:
-                    killed = run_tests().returncode != 0
+                    proc = run_tests()
                 except subprocess.TimeoutExpired:
-                    killed = True
+                    summary["crashed"].append(dict(mutant, reason="timeout"))
+                else:
+                    if proc.returncode == 0:
+                        summary["survived"].append(mutant)
+                    elif _has_assertion_failure(proc.stdout, proc.stderr):
+                        summary["killed"] += 1
+                    else:
+                        summary["crashed"].append(dict(
+                            mutant,
+                            reason="crash_without_assertion_failure",
+                            returncode=proc.returncode,
+                        ))
             finally:
                 path.write_bytes(originals[relative])
                 clear_bytecode()
-            if killed:
-                summary["killed"] += 1
-            else:
-                summary["survived"].append({
-                    "file": relative, "kind": kind, "line": line,
-                    "code": sources[relative].splitlines()[line - 1].strip()[:110],
-                })
-        summary["ok"] = not summary["survived"]
+        summary["ok"] = (not summary["survived"]) and (not summary["crashed"])
         return summary
     except (OSError, ValueError, SyntaxError, LookupError, subprocess.SubprocessError) as exc:
         return dict(summary, ok=False, error="mutation_gate_error", detail=str(exc))

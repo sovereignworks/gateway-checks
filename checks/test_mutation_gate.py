@@ -131,6 +131,18 @@ class CheckTests(unittest.TestCase):
     def test_boundary_allowed(self):
         self.assertEqual(app.check(1, 1), 2)
 """
+ERROR_HEAD = """def check(value):
+    if value < 0:
+        return 1 // 0
+    return value
+"""
+IMPORT_HEAD = """if False:
+    import mutant_missing_module
+
+
+def check(value):
+    return value
+"""
 RENAME_BASE = "".join(
     f"def h{i}(v): return v + {i}\n" for i in range(12)
 ) + "def helper_a(v): return v\n" + 'def check(x):\n    if x < 0:\n        raise ValueError("neg")\n    return x\n'
@@ -213,6 +225,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertGreaterEqual(result["mutants"], 2)
             self.assertEqual(result["killed"], result["mutants"])
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
             self.assertEqual(result["files"], ["app.py"])
             self.assertEqual((repo / "app.py").read_bytes(), original)  # test_gate: allow-source-read: verifies temporary fixture restoration
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), STRONG_APP)  # test_gate: allow-source-read: verifies temporary fixture restoration
@@ -228,6 +241,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertGreaterEqual(result["mutants"], 2)
             self.assertEqual(result["killed"], result["mutants"])
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
             self.assertFalse(list(cache.glob("app.*.pyc")) if cache.exists() else [])
 
     def test_weak_test_lets_raise_survive(self):
@@ -236,7 +250,14 @@ class MutationGateTests(unittest.TestCase):
             result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
             self.assertFalse(result["ok"])
             self.assertEqual(result["mutants"], 2)
-            self.assertEqual(result["killed"], 1)
+            self.assertEqual(result["killed"], 0)
+            self.assertEqual(len(result["crashed"]), 1)
+            self.assertEqual(result["crashed"][0]["kind"], "if")
+            self.assertEqual(
+                result["crashed"][0]["reason"],
+                "crash_without_assertion_failure",
+            )
+            self.assertEqual(len(result["survived"]), 1)
             self.assertEqual(result["survived"], [{
                 "file": "app.py", "kind": "raise", "line": 3,
                 "code": 'raise ValueError("negative")',
@@ -257,6 +278,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(result["mutants"], 2)
             self.assertEqual(result["killed"], 2)
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
             self.assertEqual(result["files"], ["app.py"])
 
     def test_excluded_paths_produce_zero_mutants(self):
@@ -276,6 +298,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(result["mutants"], 0)
             self.assertEqual(result["killed"], 0)
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
             self.assertEqual(result["files"], [])
 
     def test_baseline_failure_fails_closed(self):
@@ -287,6 +310,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(result["mutants"], 2)
             self.assertEqual(result["killed"], 0)
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
 
     def test_mutant_limit_exceeded_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,8 +322,9 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(result["mutants"], 2)
             self.assertEqual(result["killed"], 0)
             self.assertEqual(result["survived"], [])
+            self.assertEqual(result["crashed"], [])
 
-    def test_timeout_counts_as_killed_and_restores(self):
+    def test_timeout_reported_as_crash_not_killed_and_restores(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, base, head = self._repo(
                 Path(tmp),
@@ -309,12 +334,48 @@ class MutationGateTests(unittest.TestCase):
             original = (repo / "app.py").read_bytes()  # test_gate: allow-source-read: verifies temporary fixture restoration
             result = mutation_gate.run_mutation_gate(
                 repo, base, head, TEST_CMD, timeout_s=3.0)
-            self.assertTrue(result["ok"])
+            self.assertFalse(result["ok"])
             self.assertEqual(result["mutants"], 1)
-            self.assertEqual(result["killed"], 1)
+            self.assertEqual(result["killed"], 0)
             self.assertEqual(result["survived"], [])
+            self.assertEqual(len(result["crashed"]), 1)
+            self.assertEqual(result["crashed"][0]["reason"], "timeout")
             self.assertEqual((repo / "app.py").read_bytes(), original)  # test_gate: allow-source-read: verifies temporary fixture restoration
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), TIMEOUT_HEAD)  # test_gate: allow-source-read: verifies temporary fixture restoration
+
+    def test_error_only_mutant_crash_is_not_counted_as_killed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base, head = self._repo(
+                Path(tmp),
+                {"app.py": BASE_APP, "test_app.py": WEAK_TEST},
+                {"app.py": ERROR_HEAD, "test_app.py": WEAK_TEST},
+            )
+            result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["killed"], 0)
+            self.assertGreaterEqual(len(result["crashed"]), 1)
+            self.assertEqual(
+                result["crashed"][0]["reason"],
+                "crash_without_assertion_failure",
+            )
+            self.assertEqual(result["survived"], [])
+
+    def test_import_error_crash_is_not_counted_as_killed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base, head = self._repo(
+                Path(tmp),
+                {"app.py": BASE_APP, "test_app.py": WEAK_TEST},
+                {"app.py": IMPORT_HEAD, "test_app.py": WEAK_TEST},
+            )
+            result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["killed"], 0)
+            self.assertGreaterEqual(len(result["crashed"]), 1)
+            self.assertEqual(
+                result["crashed"][0]["reason"],
+                "crash_without_assertion_failure",
+            )
+            self.assertEqual(result["survived"], [])
 
     def test_cli_main_returns_zero_when_all_killed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,6 +393,7 @@ class MutationGateTests(unittest.TestCase):
             self.assertGreaterEqual(payload["mutants"], 2)
             self.assertEqual(payload["killed"], payload["mutants"])
             self.assertEqual(payload["survived"], [])
+            self.assertEqual(payload["crashed"], [])
 
     def test_cli_main_returns_one_on_survivor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,6 +408,13 @@ class MutationGateTests(unittest.TestCase):
             payload = json.loads(buffer.getvalue())
             self.assertEqual(code, 1)
             self.assertFalse(payload["ok"])
+            self.assertEqual(payload["killed"], 0)
+            self.assertEqual(len(payload["crashed"]), 1)
+            self.assertEqual(payload["crashed"][0]["kind"], "if")
+            self.assertEqual(
+                payload["crashed"][0]["reason"],
+                "crash_without_assertion_failure",
+            )
             self.assertEqual(len(payload["survived"]), 1)
             self.assertEqual(payload["survived"][0]["file"], "app.py")
             self.assertEqual(payload["survived"][0]["kind"], "raise")
@@ -363,8 +432,10 @@ class MutationGateTests(unittest.TestCase):
                     result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
                     self.assertGreaterEqual(result["mutants"], 1)
                     self.assertEqual(result["ok"], expect_ok)
+                    self.assertEqual(result["crashed"], [])
                     if expect_ok:
                         self.assertGreaterEqual(result["killed"], 1)
+                        self.assertEqual(result["killed"], result["mutants"])
                         self.assertEqual(result["survived"], [])
                     else:
                         self.assertGreaterEqual(len(result["survived"]), 1)
@@ -386,6 +457,7 @@ class MutationGateTests(unittest.TestCase):
                     self.assertGreaterEqual(result["mutants"], 1)
                     self.assertIn("new_mod.py", result["files"])
                     self.assertEqual(result["ok"], expect_ok)
+                    self.assertEqual(result["crashed"], [])
                     if expect_ok:
                         self.assertGreaterEqual(result["killed"], 1)
                         self.assertEqual(result["killed"], result["mutants"])
