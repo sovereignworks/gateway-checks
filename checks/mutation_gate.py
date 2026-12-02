@@ -9,7 +9,6 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
-import tempfile
 import tokenize
 
 
@@ -171,42 +170,54 @@ def run_mutation_gate(repo: Path, base: str, head: str, test_cmd: list[str], *,
         )
         if actual != requested or clean.returncode != 0:
             return dict(summary, error="checkout_not_at_unmodified_head")
-        # Isolate Python bytecode lookups from existing caches; suppress new caches.
-        with tempfile.TemporaryDirectory(prefix="mutation-gate-") as cache:
-            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=cache)
 
-            def run_tests():
-                return subprocess.run(
-                    test_cmd, cwd=repo, capture_output=True, text=True,
-                    timeout=timeout_s, shell=False, env=env,
-                )
-
-            try:
-                baseline = run_tests()
-            except subprocess.TimeoutExpired:
-                return dict(summary, error="baseline_tests_failed", detail="timeout")
-            if baseline.returncode != 0:
-                return dict(summary, error="baseline_tests_failed")
-            for relative, kind, line, column in targets:
-                path = paths[relative]
-                if path.read_bytes() != originals[relative]:
-                    raise ValueError("source_changed_during_gate")
-                mutated = apply_mutation(sources[relative], kind, line, column)
+        def clear_bytecode():
+            for path in paths.values():
+                cache = path.parent / "__pycache__"
                 try:
-                    path.write_bytes(mutated.encode("utf-8"))
-                    try:
-                        killed = run_tests().returncode != 0
-                    except subprocess.TimeoutExpired:
-                        killed = True
-                finally:
-                    path.write_bytes(originals[relative])
-                if killed:
-                    summary["killed"] += 1
-                else:
-                    summary["survived"].append({
-                        "file": relative, "kind": kind, "line": line,
-                        "code": sources[relative].splitlines()[line - 1].strip()[:110],
-                    })
+                    entries = list(cache.iterdir())
+                except FileNotFoundError:
+                    continue
+                for entry in entries:
+                    if entry.name.startswith(path.stem) and entry.name.endswith(".pyc"):
+                        entry.unlink(missing_ok=True)
+
+        def run_tests():
+            return subprocess.run(
+                test_cmd, cwd=repo, capture_output=True, text=True,
+                timeout=timeout_s, shell=False,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+
+        clear_bytecode()
+        try:
+            baseline = run_tests()
+        except subprocess.TimeoutExpired:
+            return dict(summary, error="baseline_tests_failed", detail="timeout")
+        if baseline.returncode != 0:
+            return dict(summary, error="baseline_tests_failed")
+        for relative, kind, line, column in targets:
+            path = paths[relative]
+            if path.read_bytes() != originals[relative]:
+                raise ValueError("source_changed_during_gate")
+            mutated = apply_mutation(sources[relative], kind, line, column)
+            try:
+                path.write_bytes(mutated.encode("utf-8"))
+                clear_bytecode()
+                try:
+                    killed = run_tests().returncode != 0
+                except subprocess.TimeoutExpired:
+                    killed = True
+            finally:
+                path.write_bytes(originals[relative])
+                clear_bytecode()
+            if killed:
+                summary["killed"] += 1
+            else:
+                summary["survived"].append({
+                    "file": relative, "kind": kind, "line": line,
+                    "code": sources[relative].splitlines()[line - 1].strip()[:110],
+                })
         summary["ok"] = not summary["survived"]
         return summary
     except (OSError, ValueError, SyntaxError, LookupError, subprocess.SubprocessError) as exc:

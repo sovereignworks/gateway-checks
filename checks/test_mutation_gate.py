@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import py_compile
 import subprocess
 import sys
 import tempfile
@@ -152,6 +153,19 @@ class MutationGateTests(unittest.TestCase):
             self.assertEqual(result["files"], ["app.py"])
             self.assertEqual((repo / "app.py").read_bytes(), original)  # test_gate: allow-source-read: verifies temporary fixture restoration
             self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), STRONG_APP)  # test_gate: allow-source-read: verifies temporary fixture restoration
+
+    def test_stale_pyc_cache_cannot_flip_mutant_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base, head = self._strong_repo(Path(tmp), STRONG_TEST)
+            py_compile.compile(str(repo / "app.py"), doraise=True)
+            cache = repo / "__pycache__"
+            self.assertTrue(list(cache.glob("app.*.pyc")))
+            result = mutation_gate.run_mutation_gate(repo, base, head, TEST_CMD)
+            self.assertTrue(result["ok"])
+            self.assertGreaterEqual(result["mutants"], 2)
+            self.assertEqual(result["killed"], result["mutants"])
+            self.assertEqual(result["survived"], [])
+            self.assertFalse(list(cache.glob("app.*.pyc")) if cache.exists() else [])
 
     def test_weak_test_lets_raise_survive(self):
         with tempfile.TemporaryDirectory() as tmp:
