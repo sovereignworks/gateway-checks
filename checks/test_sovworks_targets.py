@@ -1,4 +1,4 @@
-"""Target policy regression tests; execution and gate findings unverified."""
+"""Target policy regression tests."""
 import unittest
 
 from checks.targets import TargetConfigError, load_target
@@ -10,6 +10,16 @@ PROTECTED_PATHS = (
     '.sov-qa/approved-behaviour-changes',
     'rules/x.yml',
     'CODEOWNERS',
+    'docs/CODEOWNERS',
+    'pyproject.toml',
+    'pkg/pyproject.toml',
+    'uv.lock',
+    'pkg/uv.lock',
+    'requirements.txt',
+    'pkg/requirements.txt',
+    'requirements-dev.txt',
+    'package.json',
+    'ui/package-lock.json',
 )
 
 
