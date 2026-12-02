@@ -227,6 +227,7 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
         def __init__(self):
             self.cases = {}
             self.original_nodeids = {}
+            self.crash_report = None
             self.collection_errors = []
             self.internal_errors = []
 
@@ -266,6 +267,22 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
                 preload_worker_plugin, name=WORKER_PLUGIN, worker_path=str(TRUSTED_WORKER_PLUGIN),
             ).waitclose()
 
+        @pytest.hookimpl(optionalhook=True, tryfirst=True)
+        def pytest_handlecrashitem(self, crashitem, report):
+            if worker or report.nodeid != crashitem or report.when != '???' or not report.failed:
+                return
+
+            local_file, separator, name = crashitem.partition('::')
+            file = (pytest_root.relative_to(root) / local_file).as_posix()
+            if file not in selected:
+                raise pytest.UsageError('xdist report has no collected test identity')
+
+            # Loadgroup appends @group after the test name and any parameter ID.
+            group_start = name.find('@', name.rfind(']') + 1)
+            nodeid = crashitem if group_start < 0 else local_file + separator + name[:group_start]
+            identity = (nodeid, file, nodeid.removeprefix(local_file + '::'))
+            self.crash_report = (report, identity)
+
         @pytest.hookimpl(optionalhook=True, specname='pytest_testnodedown')
         def pytest_xdist_worker_down(self, error):
             # Worker option parsing happens before xdist can send workeroutput.
@@ -301,7 +318,12 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
         def pytest_runtest_logreport(self, report):
             if worker:
                 return
-            identity = getattr(report, 'gateway_case', None)
+            crash = self.crash_report is not None and self.crash_report[0] is report
+            if crash:
+                _, identity = self.crash_report
+                self.crash_report = None
+            else:
+                identity = getattr(report, 'gateway_case', None)
             if identity is None:
                 if getattr(report, 'node', None) is not None:
                     raise pytest.UsageError('xdist report has no collected test identity')
@@ -313,7 +335,9 @@ def stream_plugin(pytest, root, selected, source_paths, *, pytest_root=None, wor
                 'name': name,
                 'outcomes': [],
             })
-            if report.failed:
+            if crash:
+                case['outcomes'][:] = [['failure', report.longreprtext]]
+            elif report.failed:
                 kind = 'failure' if report.when == 'call' else 'error'
                 case['outcomes'].append([kind, report.longreprtext])
             elif report.skipped:

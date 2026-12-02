@@ -305,6 +305,86 @@ class RealXdistTests(unittest.TestCase):
             self.assertTrue(entries['a'].startswith('gw'))
             self.assertEqual(entries['a'], entries['b'])
 
+    def test_xdist_worker_crash_keeps_other_cases(self):
+        test_rel = 'packages/demo/tests/test_sample.py'
+        for phase, crash in (
+            ('call', 'os._exit(1)'),
+            ('teardown', 'request.addfinalizer(lambda: os._exit(1))'),
+        ):
+            with self.subTest(phase=phase):
+                proc, stream_raw, nonce = self.run_pytest_junit_xdist({
+                    test_rel: (
+                        'import os\n'
+                        'import pytest\n\n'
+                        '@pytest.mark.xdist_group("crash@group")\n'
+                        '@pytest.mark.parametrize("value", [1], ids=["case@one"])\n'
+                        'def test_crash(request, value):\n'
+                        '    if os.environ["PYTEST_XDIST_WORKER"] in {"gw0", "gw1"}:\n'
+                        f'        {crash}\n\n'
+                        '@pytest.mark.xdist_group("crash@group")\n'
+                        'def test_pass_two():\n'
+                        '    pass\n\n'
+                        '@pytest.mark.xdist_group("survivors")\n'
+                        'def test_pass_one():\n'
+                        '    pass\n\n'
+                        '@pytest.mark.xdist_group("survivors")\n'
+                        'def test_fail():\n'
+                        '    assert False, "ordinary failure"\n'
+                    ),
+                })
+                output = proc.stdout + proc.stderr
+                self.assertNotIn('INTERNALERROR', output)
+                self.assertEqual(proc.returncode, 1, msg=output)
+                self.assertTrue(stream_raw, msg=output)
+                payload = json.loads(stream_raw)
+                self.assertEqual(payload['nonce'], nonce)
+                self.assertEqual(len(payload['cases']), 4)
+                cases = {case['name']: case for case in payload['cases']}
+                crash_name = 'test_crash[case@one]'
+                self.assertEqual(set(cases), {'test_pass_one', 'test_pass_two', 'test_fail', crash_name})
+                self.assertTrue(all(case['file'] == test_rel for case in cases.values()))
+                for name in ('test_pass_one', 'test_pass_two'):
+                    self.assertEqual(cases[name]['outcomes'], [])
+                (kind, detail), = cases['test_fail']['outcomes']
+                self.assertEqual(kind, 'failure')
+                self.assertIn('ordinary failure', detail)
+                (kind, detail), = cases[crash_name]['outcomes']
+                self.assertEqual(kind, 'failure')
+                self.assertIn(
+                    f"crashed while running 'tests/test_sample.py::{crash_name}@crash@group'",
+                    detail,
+                )
+
+    def test_xdist_rejects_unidentified_worker_report(self):
+        import pytest
+
+        test_rel = 'packages/demo/tests/test_sample.py'
+        proc, stream_raw, _ = self.run_pytest_junit_xdist(
+            {
+                'packages/demo/conftest.py': (
+                    'import os\n'
+                    'import pytest\n\n'
+                    '@pytest.hookimpl(hookwrapper=True)\n'
+                    'def pytest_report_to_serializable(report):\n'
+                    '    data = (yield).get_result()\n'
+                    '    if report.when == "call":\n'
+                    '        worker = os.environ["PYTEST_XDIST_WORKER"]\n'
+                    '        del data["gateway_case"]\n'
+                    '        data["when"] = "???"\n'
+                    '        data["outcome"] = "failed"\n'
+                    '        data["longrepr"] = (\n'
+                    '            f"worker {worker!r} crashed while running {report.nodeid!r}"\n'
+                    '        )\n'
+                ),
+                test_rel: 'def test_ok():\n    pass\n',
+            },
+            extra_env={'GATEWAY_SELECTED_TESTS': json.dumps([test_rel])},
+        )
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, int(pytest.ExitCode.USAGE_ERROR), msg=output)
+        self.assertEqual(stream_raw, '')
+        self.assertIn('xdist report has no collected test identity', output)
+
     def test_xdist_uses_trusted_worker_with_checks_on_ini_pythonpath(self):
         test_rel = 'packages/demo/tests/test_sample.py'
         config = TARGET_CONFIG.replace(
