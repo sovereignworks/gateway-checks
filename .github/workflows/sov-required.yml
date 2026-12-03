@@ -5,7 +5,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   merge_group:
-permissions: { contents: read }
+permissions: { contents: read, checks: read }
 env:
   BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
   HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
@@ -14,6 +14,7 @@ env:
   CHECKS_SHA: ${{ github.workflow_sha }}
 jobs:
   analyse:
+    permissions: { contents: read }
     runs-on: [self-hosted, gateway]
     outputs:
       approved_patch: ${{ steps.approval.outputs.approved_patch }}
@@ -48,6 +49,7 @@ jobs:
           printf 'test_matrix={"include":%s}\n' "$packages" >> "$GITHUB_OUTPUT"
           python3 -I "$scratch/checks/checks/test_edits.py" "$scratch/target" "$BASE_SHA" "$HEAD_SHA"
   pair:
+    permissions: { contents: read }
     needs: analyse
     if: always() && !cancelled()
     runs-on: [self-hosted, gateway]
@@ -143,6 +145,7 @@ jobs:
           unset auth
           exec python3 -I "$scratch/checks/checks/review_check.py" "$GITHUB_REPOSITORY" "$HEAD_SHA"
   all-predicates-ran:
+    permissions: { contents: read }
     if: always()
     needs: [analyse, pair, review]
     runs-on: [self-hosted, gateway]
