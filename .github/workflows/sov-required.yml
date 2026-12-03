@@ -5,7 +5,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   merge_group:
-permissions: { contents: read }
+permissions: { contents: read, checks: read }
 env:
   BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
   HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
@@ -14,6 +14,7 @@ env:
   CHECKS_SHA: ${{ github.workflow_sha }}
 jobs:
   analyse:
+    permissions: { contents: read }
     runs-on: [self-hosted, gateway]
     outputs:
       approved_patch: ${{ steps.approval.outputs.approved_patch }}
@@ -48,6 +49,7 @@ jobs:
           printf 'test_matrix={"include":%s}\n' "$packages" >> "$GITHUB_OUTPUT"
           python3 -I "$scratch/checks/checks/test_edits.py" "$scratch/target" "$BASE_SHA" "$HEAD_SHA"
   pair:
+    permissions: { contents: read }
     needs: analyse
     if: always() && !cancelled()
     runs-on: [self-hosted, gateway]
@@ -120,11 +122,30 @@ jobs:
           fi
           exec python3 -I "$SCRATCH/checks/checks/pair.py" "$SCRATCH/base" "$SCRATCH/head" "$GITHUB_REPOSITORY" "$BASE_SHA" "$HEAD_SHA" "$APPROVED_PATCH" "${scope[@]}"
   review:
+    permissions: { contents: read, checks: read }
     runs-on: [self-hosted, gateway]
     steps:
-      - name: plumbing (cross-family review verdict check will run here)
-        run: echo "event=$GITHUB_EVENT_NAME repo=$GITHUB_REPOSITORY head=$HEAD_SHA runner=$RUNNER_NAME"
+      - name: Verify cross-family review check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$GATEWAY_WORKFLOW_REF" in
+            sovereignworks/gateway-checks/.github/workflows/sov-required.yml@*) ;;
+            *) echo 'Required workflow provenance could not be verified' >&2; exit 1 ;;
+          esac
+          for sha in "$HEAD_SHA" "$GATEWAY_WORKFLOW_SHA"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+          scratch=$(mktemp -d "${RUNNER_TEMP}/gateway.XXXXXXXX")
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git init -q "$scratch/checks"
+          git -C "$scratch/checks" -c http.extraheader="$auth" fetch --no-tags https://github.com/sovereignworks/gateway-checks "$GATEWAY_WORKFLOW_SHA"
+          git -C "$scratch/checks" checkout --detach "$GATEWAY_WORKFLOW_SHA"
+          unset auth
+          exec python3 -I "$scratch/checks/checks/review_check.py" "$GITHUB_REPOSITORY" "$HEAD_SHA"
   all-predicates-ran:
+    permissions: { contents: read }
     if: always()
     needs: [analyse, pair, review]
     runs-on: [self-hosted, gateway]
