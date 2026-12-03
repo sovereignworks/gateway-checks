@@ -65,6 +65,8 @@ def qualified_repo(repo):
 def test_command(repo):
     return list(load_target(qualified_repo(repo)).command)
 
+test_command.__test__ = False
+
 
 def reject_package_metadata(root):
     entries = subprocess.check_output(
@@ -785,9 +787,13 @@ def run_suite(root, xml, command, selected=None, *, repo=None):
 def test_counts(xml):
     return Counter(case.attrib['file'] for case in ET.parse(xml).getroot().iter('testcase'))
 
+test_counts.__test__ = False
+
 
 def test_count_drops(baseline, candidate):
     return sorted(name for name, count in baseline.items() if candidate[name] < count)
+
+test_count_drops.__test__ = False
 
 
 def select_pair_tests(base, head, base_sha, head_sha, config):
