@@ -13,12 +13,19 @@ CHECKS_ROOT = Path(__file__).resolve().parents[1]
 SANDBOX_REPO = 'sovereignworks/gateway-sandbox'
 REPOSITORY = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+')
 METADATA_PATHS = ('**/*.dist-info/**', '**/*.egg-info/**')
+UV_PROTECTED_DEFAULTS = ('**/uv.lock', '**/uv.toml', '**/.python-version', '**/.python-versions')
 PROTECTED_DEFAULTS = (
     '**/conftest.py', '**/pytest.ini', '**/tox.ini', '**/setup.cfg',
     '**/pyproject.toml', *METADATA_PATHS,
-    '.github/**', '**/CODEOWNERS',
+    '.github/**', '**/.github/**', '**/CODEOWNERS',
+    *UV_PROTECTED_DEFAULTS,
+    '**/*requirements*.txt', '**/requirements/**/*.txt', '**/constraints*.txt',
+    '**/requirements*.in', '**/setup.py', '**/poetry.lock', '**/Pipfile*',
+    '**/package*.json', '**/npm-shrinkwrap.json', '**/.npmrc', '**/yarn.lock',
+    '**/.yarnrc.yml', '**/pnpm-lock.yaml',
+    '**/Makefile', '**/noxfile.py', '**/Dockerfile*', '**/action.yml',
+    '**/action.yaml', '**/scripts/**', '**/.sov-qa/**', '**/rules/**',
 )
-UV_PROTECTED_DEFAULTS = ('**/uv.lock', '**/uv.toml', '**/.python-version', '**/.python-versions')
 DEFAULT_SIDE_TIMEOUT = 900
 CONFIG_KEYS = {
     'test': {
@@ -80,7 +87,8 @@ class Target:
     side_timeout_s: int = DEFAULT_SIDE_TIMEOUT
 
     def is_protected(self, path):
-        if is_package_metadata(path):
+        folded = path.casefold()
+        if any(matches_path(folded, pattern.casefold()) for pattern in PROTECTED_DEFAULTS):
             return True
         if any(matches_path(path, pattern) for pattern in self.protected_defaults + self.protected_paths):
             return True
@@ -370,8 +378,6 @@ def load_target(repo):
         raise TargetConfigError(f'{repo}: approvals.dir must be {expected_dir!r}')
 
     protected_defaults = PROTECTED_DEFAULTS + tuple(deploy)
-    if uv is not None:
-        protected_defaults += UV_PROTECTED_DEFAULTS
     return Target(
         command=tuple(argv), test_paths=tuple(test_paths or ()), protected_paths=tuple(protected_paths),
         runner_label=label, approvals_dir=expected_dir, protected_defaults=protected_defaults,
